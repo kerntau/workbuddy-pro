@@ -3,7 +3,7 @@
 import {useEffect, useRef, useState} from 'react';
 import Image from 'next/image';
 import {useRouter} from 'next/navigation';
-import {Loader2, LogIn} from 'lucide-react';
+import {Eye, EyeOff, Loader2, LogIn} from 'lucide-react';
 import {errText} from '@/lib/api';
 import {withBasePath} from '@/lib/base-path';
 import {useAuth} from '@/lib/auth-context';
@@ -42,6 +42,7 @@ export default function LoginLanding() {
   const t = useT();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [loginOpen, setLoginOpen] = useState(false);
@@ -85,6 +86,7 @@ export default function LoginLanding() {
     if (!open) {
       secretClicks.current = 0;
       setPassword('');
+      setShowPassword(false);
       setError('');
       // 关闭后把焦点还给 Logo。原先靠 DialogContent 的 onCloseAutoFocus，
       // 但那个 prop 会被透传到 DOM 上（控制台报 Unknown event handler property），
@@ -142,16 +144,16 @@ export default function LoginLanding() {
           type="button"
           onClick={handleSecretClick}
           aria-label="站点图标"
-          className="rounded-xl outline-none transition-opacity duration-150 hover:opacity-70 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-4 focus-visible:ring-offset-background"
+          className="rounded-2xl outline-none ring-1 ring-border/40 shadow-sm transition-opacity duration-150 hover:opacity-80 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-4 focus-visible:ring-offset-background"
         >
           <Image
             src={withBasePath('/liora-icon.png')}
             alt=""
-            width={40}
-            height={40}
+            width={64}
+            height={64}
             priority
             draggable={false}
-            className="size-10 select-none object-contain"
+            className="size-16 select-none rounded-2xl object-contain"
           />
         </button>
 
@@ -185,11 +187,19 @@ export default function LoginLanding() {
       {/* 真实登录入口：默认关闭，只在连点 Logo 3 次后出现 */}
       <Dialog open={loginOpen} onOpenChange={handleLoginOpenChange}>
         <DialogContent className="max-w-[380px]" showCloseButton={false}>
-          <DialogHeader>
+          <DialogHeader className="items-center">
+            <Image
+              src={withBasePath('/liora-icon.png')}
+              alt=""
+              width={44}
+              height={44}
+              draggable={false}
+              className="mb-1.5 size-11 select-none rounded-xl object-contain shadow-sm ring-1 ring-border/40"
+            />
             <DialogTitle className="text-center">{t('login.submit')}</DialogTitle>
             <DialogDescription className="text-center">{t('login.subtitle')}</DialogDescription>
           </DialogHeader>
-          <form onSubmit={submit} className="flex min-h-0 flex-col">
+          <form onSubmit={submit} method="post" className="flex min-h-0 flex-col">
             <DialogBody className="max-h-[min(400px,calc(100dvh-14rem))]">
               <div className="space-y-4 px-6 pb-2 pt-1">
                 <div className="space-y-1.5">
@@ -200,24 +210,36 @@ export default function LoginLanding() {
                     id="username"
                     name="username"
                     autoComplete="username"
+                    autoFocus
                     value={username}
                     onChange={(e) => setUsername(e.target.value)}
-                    placeholder="admin"
+                    placeholder={t('login.usernamePlaceholder')}
                   />
                 </div>
                 <div className="space-y-1.5">
                   <Label htmlFor="password" className="text-[11px] text-muted-foreground">
                     {t('login.password')}
                   </Label>
-                  <Input
-                    id="password"
-                    name="password"
-                    type="password"
-                    autoComplete="current-password"
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder={t('login.passwordPlaceholder')}
-                  />
+                  <div className="relative">
+                    <Input
+                      id="password"
+                      name="password"
+                      type={showPassword ? 'text' : 'password'}
+                      autoComplete="current-password"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder={t('login.passwordPlaceholder')}
+                      className="pr-9"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((prev) => !prev)}
+                      aria-label={showPassword ? '隐藏密码' : '显示密码'}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded p-1 text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      {showPassword ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+                    </button>
+                  </div>
                 </div>
 
                 {expired && !error && (
