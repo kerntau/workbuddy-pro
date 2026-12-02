@@ -1,8 +1,12 @@
+<div align="center">
+
 # Workbuddy Pro
 
-腾讯 CodeBuddy 账号池管理控制台与 OpenAI 兼容网关。
+**腾讯 CodeBuddy 账号池管理控制台与 OpenAI 兼容网关**
 
-[English](README.en.md) · [下载](https://github.com/kerntau/workbuddy-pro/releases/latest) · [更新日志](CHANGELOG.md) · [反馈](https://github.com/kerntau/workbuddy-pro/issues)
+**简体中文** &nbsp;·&nbsp; [English](./README.en.md) &nbsp;&nbsp;|&nbsp;&nbsp; [下载](https://github.com/kerntau/workbuddy-pro/releases/latest) &nbsp;·&nbsp; [更新日志](CHANGELOG.md) &nbsp;·&nbsp; [反馈](https://github.com/kerntau/workbuddy-pro/issues)
+
+</div>
 
 > **告示**：本项目仅供个人学习与自用，与腾讯、CodeBuddy 等相关方无隶属或官方合作关系。如有侵权、冒犯或其他不妥之处，请通过 [Issues](https://github.com/kerntau/workbuddy-pro/issues) 联系反馈，我会及时核实并处理。
 

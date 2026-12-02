@@ -1,8 +1,12 @@
+<div align="center">
+
 # Workbuddy Pro
 
-Tencent CodeBuddy account pool console and OpenAI-compatible gateway.
+**Tencent CodeBuddy Account Pool Console & OpenAI-Compatible Gateway**
 
-[简体中文](README.md) · [Downloads](https://github.com/kerntau/workbuddy-pro/releases/latest) · [Changelog](CHANGELOG.md) · [Feedback](https://github.com/kerntau/workbuddy-pro/issues)
+[简体中文](./README.md) &nbsp;·&nbsp; **English** &nbsp;&nbsp;|&nbsp;&nbsp; [Downloads](https://github.com/kerntau/workbuddy-pro/releases/latest) &nbsp;·&nbsp; [Changelog](CHANGELOG.md) &nbsp;·&nbsp; [Feedback](https://github.com/kerntau/workbuddy-pro/issues)
+
+</div>
 
 > **Notice**: This project is maintained for personal learning and use. It is not affiliated with or officially endorsed by Tencent, CodeBuddy or related parties. If anything infringes your rights, causes offense or otherwise needs attention, please contact me through [Issues](https://github.com/kerntau/workbuddy-pro/issues). I will review and address it promptly.
 
