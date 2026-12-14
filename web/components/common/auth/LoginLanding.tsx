@@ -144,7 +144,7 @@ export default function LoginLanding() {
           type="button"
           onClick={handleSecretClick}
           aria-label="站点图标"
-          className="rounded-2xl outline-none ring-1 ring-border/40 shadow-sm transition-opacity duration-150 hover:opacity-80 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-4 focus-visible:ring-offset-background"
+          className="rounded-2xl p-2 outline-none transition-opacity duration-150 hover:opacity-80 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-4 focus-visible:ring-offset-background dark:bg-white/95 dark:shadow-sm"
         >
           <Image
             src={withBasePath('/liora-icon.png')}
@@ -153,7 +153,7 @@ export default function LoginLanding() {
             height={64}
             priority
             draggable={false}
-            className="size-16 select-none rounded-2xl object-contain"
+            className="size-16 select-none object-contain"
           />
         </button>
 
@@ -188,14 +188,16 @@ export default function LoginLanding() {
       <Dialog open={loginOpen} onOpenChange={handleLoginOpenChange}>
         <DialogContent className="max-w-[380px]" showCloseButton={false}>
           <DialogHeader className="items-center">
-            <Image
-              src={withBasePath('/liora-icon.png')}
-              alt=""
-              width={44}
-              height={44}
-              draggable={false}
-              className="mb-1.5 size-11 select-none rounded-xl object-contain shadow-sm ring-1 ring-border/40"
-            />
+            <div className="mb-1.5 rounded-xl p-1.5 dark:bg-white/95">
+              <Image
+                src={withBasePath('/liora-icon.png')}
+                alt=""
+                width={44}
+                height={44}
+                draggable={false}
+                className="size-11 select-none object-contain"
+              />
+            </div>
             <DialogTitle className="text-center">{t('login.submit')}</DialogTitle>
             <DialogDescription className="text-center">{t('login.subtitle')}</DialogDescription>
           </DialogHeader>
