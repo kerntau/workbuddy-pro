@@ -4,7 +4,7 @@
 
 **Tencent CodeBuddy Account Pool Console & OpenAI-Compatible Gateway**
 
-[简体中文](./README.md) &nbsp;·&nbsp; **English** &nbsp;&nbsp;|&nbsp;&nbsp; [Downloads](https://github.com/kerntau/workbuddy-pro/releases/latest) &nbsp;·&nbsp; [Changelog](CHANGELOG.md) &nbsp;·&nbsp; [Feedback](https://github.com/kerntau/workbuddy-pro/issues)
+[简体中文](README.md) &nbsp;·&nbsp; **English** &nbsp;&nbsp;|&nbsp;&nbsp; [Downloads](https://github.com/kerntau/workbuddy-pro/releases/latest) &nbsp;·&nbsp; [Changelog](CHANGELOG.md) &nbsp;·&nbsp; [Feedback](https://github.com/kerntau/workbuddy-pro/issues)
 
 </div>
 
@@ -17,6 +17,8 @@
 - Usage statistics, request logs, visual configuration and backups.
 
 ## Quick start
+
+You need a server that can run Docker (1 vCPU / 1 GB is enough to run; **source-based one-click updates build upstream locally, so 2 vCPU / 2 GB + SSD is recommended** — on smaller hosts prefer image-mode updates). Windows desktop users can use the graphical installer directly.
 
 ### Windows
 

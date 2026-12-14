@@ -361,7 +361,6 @@
   },
   "accounts": {
     "badgeBanned": "● 账号被封禁",
-    "copyUid": "复制 UID",
     "bannedHint": "上游因账号异常行为限制使用；重新登录无法解除，请向腾讯提交反馈申诉。",
     "proxyLine": "出口线路",
     "proxyDirect": "默认出口",
@@ -449,10 +448,13 @@
     "notePlaceholder": "例如：张叔叔（高中同学）",
     "noteSaved": "备注已保存",
     "noteCleared": "备注已清除",
+    "noNote": "无备注",
+    "longIdleBadge": "长期未活动",
+    "longIdleTitle": "最近 7 天没有成功对话，账号可能已失效。可点该账号的「刷新积分」验证一次（只查余额，不发聊天请求）。",
     "weight": "权重",
     "weightTitle": "账号权重",
     "weightDesc": "设置「{name}」的选号权重。",
-    "weightHint": "这是乘数：2 表示同等条件下被抽中的机会约为默认的两倍，0.5 表示减半。默认 1，范围 0.1–100。它不改变账号是否可用（冷却、禁用、在途占满照旧拦截），也不会让低权重的号完全轮不到。保存后会自动重载上游。",
+    "weightHint": "这是乘数：2 表示同等条件下被抽中的机会约为默认的两倍，0.5 表示减半。默认 1，范围 0.1–100。它不改变账号是否可用（冷却、禁用、在途占满照旧拦截），也不会让低权重的号完全轮不到。保存后会自动重载上游。成本分层优先于权重：已实测收费的账号不会因为权重高就抢过免费账号，权重只在同一成本层内放大命中率。",
     "weightSaved": "权重已保存：×{weight}",
     "weightCleared": "已恢复默认权重（1）",
     "skipTasksBadge": "不参与任务",
@@ -646,7 +648,8 @@
     "reloginQueueWaitingCount": "列表（共 {count} 个）",
     "reloginQueueListHint": "点击行跳转 · 点重登直达",
     "badgeNeedsRelogin": "● 需重登",
-    "badgeNeedsReloginTitle": "登录态已被上游作废（积分查询连续返回 401）。请点「重登」重新扫码；重新登录成功后该标记会自动清除。"
+    "badgeNeedsReloginTitle": "登录态已被上游作废（积分查询连续返回 401）。请点「重登」重新扫码；重新登录成功后该标记会自动清除。",
+    "copyUid": "复制 UID"
   },
   "whatsNew": {
     "title": "本次更新：v{version}",
@@ -858,6 +861,11 @@
     "last24h": "近 24 小时",
     "filterKey": "密钥",
     "allKeys": "全部密钥",
+    "filterAccount": "账号",
+    "allAccounts": "全部账号",
+    "accountNone": "未采集",
+    "accountNameWithUid": "{name} · {uid8}",
+    "accountCollisionLabel": "{names} · {uid8}（{count} 个账号共用，无法分开筛选）",
     "filterIp": "来源 IP",
     "reset": "重置",
     "colTime": "时间",
@@ -1164,7 +1172,7 @@
     "filterEmptyTitle": "{label}：当前范围内没有记录",
     "filterNoRecords": "「{label}」在当前时间范围内没有记录。",
     "filterHint": "点上方的「全部」可看其它类型，也可以放宽时间范围再试。",
-    "globalNoTasks": "国际版（workbuddy.ai）**没有签到 / 猫猫旅行 / 开学季 / 夜猫任务**——上游对这类账号直接跳过、不发起请求（避免风控）；积分只来自一次性 trial。",
+    "globalNoTasks": "国际版（workbuddy.ai）**没有签到 / 猫猫旅行 / 开学季 / 夜猫任务**——上游对这类账号直接跳过、不发起请求（避免风控）。每日积分主要来自**活跃上报**（每天约 30 分），不要关闭它。",
     "globalKeepalive": "**保活与活跃上报照常执行**，有记录时会显示在这里。要看签到与旅行请切回「国内版」。",
     "noTaskRecords": "暂无自动任务记录。上游的签到 / 猫猫旅行 / 活跃上报 / 保活结果会打在容器日志里，后台每 45 秒采集一次并长期保留（容器重建也不会丢）。",
     "noTaskRecordsHint": "想立刻看到结果，点右上角「立即采集」。",
@@ -1222,7 +1230,7 @@
     "schedulerKeepUpstream": "只保留上游",
     "schedulerKeepPanel": "只保留面板",
     "schedulerKeptUpstream": "已改为上游调度（面板的签到/领取补偿已关闭）",
-    "schedulerKeptPanel": "已改为面板计划（上游的签到/活跃上报已关闭）",
+    "schedulerKeptPanel": "已改为面板签到（上游签到已关闭；活跃上报保持不变）",
     "schedulerReloadPending": "上游重载未完成",
     "dailyRan": "今日已跑",
     "dailyRunDone": "已执行",
@@ -1284,7 +1292,9 @@
     "addHour": "添加时刻",
     "removeHour": "移除时刻",
     "reportCountOutOfRange": "后端允许 {min}-{max} 条，当前值超出范围，请重新选择",
-    "schedulerKeepNote": "「只保留上游」会重新开启上游的签到与活跃上报；「只保留面板」会关闭它们。"
+    "schedulerKeepNote": "「只保留上游」会重新开启上游签到；「只保留面板」只关闭上游签到。活跃上报面板没有等价任务，不会被关闭。",
+    "activityOffTitle": "上游「活跃上报」已关闭",
+    "activityOffDesc": "面板没有等价的活跃上报任务。国际版每天约 30 积分、国内版连登兑换/抽奖/礼包都依赖它，建议在下方重新开启。"
   },
   "addAccount": {
     "title": "添加腾讯账号 · {realm}",

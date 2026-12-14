@@ -361,7 +361,6 @@
   },
   "accounts": {
     "badgeBanned": "● 帳號被封禁",
-    "copyUid": "複製 UID",
     "bannedHint": "上游因帳號異常行為限制使用；重新登入無法解除，請向騰訊提交回饋申訴。",
     "proxyLine": "出口線路",
     "proxyDirect": "預設出口",
@@ -449,10 +448,13 @@
     "notePlaceholder": "例如：張叔叔（高中同學）",
     "noteSaved": "備註已儲存",
     "noteCleared": "備註已清除",
+    "noNote": "無備註",
+    "longIdleBadge": "長期未活動",
+    "longIdleTitle": "最近 7 天沒有成功對話，帳號可能已失效。可點該帳號的「刷新積分」驗證一次（只查餘額，不發聊天請求）。",
     "weight": "權重",
     "weightTitle": "帳號權重",
     "weightDesc": "設定「{name}」的選號權重。",
-    "weightHint": "這是乘數：2 表示同等條件下被抽中的機會約為預設的兩倍，0.5 表示減半。預設 1，範圍 0.1–100。它不改變帳號是否可用（冷卻、停用、在途佔滿照舊攔截），也不會讓低權重的號完全輪不到。儲存後會自動重新載入上游。",
+    "weightHint": "這是乘數：2 表示同等條件下被抽中的機會約為預設的兩倍，0.5 表示減半。預設 1，範圍 0.1–100。它不改變帳號是否可用（冷卻、停用、在途佔滿照舊攔截），也不會讓低權重的號完全輪不到。儲存後會自動重新載入上游。成本分層優先於權重：已實測收費的帳號不會因為權重高就搶過免費帳號，權重只會在同一成本層內放大命中率。",
     "weightSaved": "權重已儲存：×{weight}",
     "weightCleared": "已恢復預設權重（1）",
     "skipTasksBadge": "不參與任務",
@@ -646,7 +648,8 @@
     "reloginQueueWaitingCount": "列表（共 {count} 個）",
     "reloginQueueListHint": "點擊列切換 · 點重登直達",
     "badgeNeedsRelogin": "● 需重登",
-    "badgeNeedsReloginTitle": "登入狀態已被上游作廢（積分查詢連續回傳 401）。請點「重登」重新掃碼；重新登入成功後標記會自動清除。"
+    "badgeNeedsReloginTitle": "登入狀態已被上游作廢（積分查詢連續回傳 401）。請點「重登」重新掃碼；重新登入成功後標記會自動清除。",
+    "copyUid": "複製 UID"
   },
   "whatsNew": {
     "title": "本次更新：v{version}",
@@ -858,6 +861,11 @@
     "last24h": "近 24 小時",
     "filterKey": "金鑰",
     "allKeys": "全部金鑰",
+    "filterAccount": "帳號",
+    "allAccounts": "全部帳號",
+    "accountNone": "未擷取",
+    "accountNameWithUid": "{name} · {uid8}",
+    "accountCollisionLabel": "{names} · {uid8}（{count} 個帳號共用，無法分開篩選）",
     "filterIp": "來源 IP",
     "reset": "重設",
     "colTime": "時間",
@@ -1166,7 +1174,7 @@
     "filterEmptyTitle": "{label}：目前範圍內沒有紀錄",
     "filterNoRecords": "「{label}」在目前時間範圍內沒有紀錄。",
     "filterHint": "點上方的「全部」可看其它類型，也可以放寬時間範圍再試。",
-    "globalNoTasks": "國際版（workbuddy.ai）**沒有簽到 / 貓貓旅行 / 開學季 / 夜貓任務**——上游對這類帳號直接跳過、不發起請求（避免風控）；積分只來自一次性 trial。",
+    "globalNoTasks": "國際版（workbuddy.ai）**沒有簽到 / 貓貓旅行 / 開學季 / 夜貓任務**——上游對這類帳號直接跳過、不發起請求（避免風控）。每日積分主要來自**活躍回報**（每天約 30 分），不要關閉它。",
     "globalKeepalive": "**保活與活躍回報照常執行**，有紀錄時會顯示在這裡。要看簽到與旅行請切回「中國版」。",
     "noTaskRecords": "暫無自動任務紀錄。上游的簽到 / 貓貓旅行 / 活躍回報 / 保活結果會寫在容器日誌裡，後台每 45 秒擷取一次並長期保留（容器重建也不會遺失）。",
     "noTaskRecordsHint": "想立刻看到結果，點右上角「立即擷取」。",
@@ -1222,7 +1230,7 @@
     "schedulerKeepUpstream": "只保留上游",
     "schedulerKeepPanel": "只保留面板",
     "schedulerKeptUpstream": "已改為上游排程（面板的簽到/領取補償已關閉）",
-    "schedulerKeptPanel": "已改為面板計畫（上游的簽到/活躍回報已關閉）",
+    "schedulerKeptPanel": "已改為面板簽到（上游簽到已關閉；活躍回報保持不變）",
     "schedulerReloadPending": "上游重新載入未完成",
     "dailyRan": "今日已跑",
     "dailyRunDone": "已執行",
@@ -1284,7 +1292,9 @@
     "addHour": "新增時刻",
     "removeHour": "移除時刻",
     "reportCountOutOfRange": "後端允許 {min}-{max} 條，目前值超出範圍，請重新選擇",
-    "schedulerKeepNote": "「只保留上游」會重新開啟上游的簽到與活躍上報；「只保留面板」會關閉它們。"
+    "schedulerKeepNote": "「只保留上游」會重新開啟上游簽到；「只保留面板」只關閉上游簽到。活躍回報面板沒有等價任務，不會被關閉。",
+    "activityOffTitle": "上游「活躍回報」已關閉",
+    "activityOffDesc": "面板沒有等價的活躍回報任務。國際版每天約 30 積分、國內版連登兌換/抽獎/禮包都依賴它，建議在下方重新開啟。"
   },
   "addAccount": {
     "title": "新增騰訊帳號 · {realm}",

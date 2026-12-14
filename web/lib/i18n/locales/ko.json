@@ -361,7 +361,6 @@
   },
   "accounts": {
     "badgeBanned": "● 계정 이용 정지",
-    "copyUid": "UID 복사",
     "bannedHint": "비정상 활동으로 업스트림에서 계정 이용을 제한했습니다. 다시 로그인해도 해제되지 않습니다. Tencent에 이의를 제기하세요.",
     "proxyLine": "송신 경로",
     "proxyDirect": "기본 경로",
@@ -449,10 +448,13 @@
     "notePlaceholder": "예: 장 아저씨(고등학교 동창)",
     "noteSaved": "메모를 저장했습니다",
     "noteCleared": "메모를 삭제했습니다",
+    "noNote": "메모 없음",
+    "longIdleBadge": "장기 미활동",
+    "longIdleTitle": "최근 7일 동안 성공한 채팅이 없습니다. 계정이 만료되었을 수 있습니다. 이 계정의 “크레딧 새로고침”으로 한 번 확인할 수 있습니다(잔액 조회만, 채팅 요청 없음).",
     "weight": "가중치",
     "weightTitle": "계정 가중치",
     "weightDesc": "「{name}」의 선택 가중치를 설정합니다.",
-    "weightHint": "이 값은 배수입니다. 2이면 동일 조건에서 선택될 확률이 약 2배, 0.5면 절반입니다. 기본값 1, 범위 0.1–100. 계정 사용 가능 여부(쿨다운·비활성·동시 처리 한도)는 바뀌지 않으며, 가중치가 낮은 계정이 완전히 제외되지도 않습니다. 저장하면 업스트림을 자동으로 다시 불러옵니다.",
+    "weightHint": "이 값은 배수입니다. 2이면 동일 조건에서 선택될 확률이 약 2배, 0.5면 절반입니다. 기본값 1, 범위 0.1–100. 계정 사용 가능 여부(쿨다운·비활성·동시 처리 한도)는 바뀌지 않으며, 가중치가 낮은 계정이 완전히 제외되지도 않습니다. 저장하면 업스트림을 자동으로 다시 불러옵니다. 비용 계층이 우선합니다. 유료로 측정된 계정은 가중치를 높여도 무료 계정보다 우선 선택되지 않으며, 가중치는 같은 비용 계층 안에서만 적용됩니다.",
     "weightSaved": "가중치를 저장했습니다: ×{weight}",
     "weightCleared": "기본 가중치(1)로 되돌렸습니다",
     "skipTasksBadge": "작업 제외",
@@ -646,7 +648,8 @@
     "reloginQueueWaitingCount": "목록(총 {count}개)",
     "reloginQueueListHint": "행 클릭으로 전환 · 재로그인은 바로 시작",
     "badgeNeedsRelogin": "● 재로그인",
-    "badgeNeedsReloginTitle": "로그인 상태가 업스트림에서 무효화되었습니다(청구 조회가 401을 계속 반환). '재로그인'으로 다시 스캔하세요. 성공하면 자동으로 해제됩니다."
+    "badgeNeedsReloginTitle": "로그인 상태가 업스트림에서 무효화되었습니다(청구 조회가 401을 계속 반환). '재로그인'으로 다시 스캔하세요. 성공하면 자동으로 해제됩니다.",
+    "copyUid": "UID 복사"
   },
   "whatsNew": {
     "title": "이번 업데이트: v{version}",
@@ -858,6 +861,11 @@
     "last24h": "최근 24시간",
     "filterKey": "키",
     "allKeys": "모든 키",
+    "filterAccount": "계정",
+    "allAccounts": "모든 계정",
+    "accountNone": "수집되지 않음",
+    "accountNameWithUid": "{name} · {uid8}",
+    "accountCollisionLabel": "{names} · {uid8} ({count}개 계정이 공유, 개별 필터 불가)",
     "filterIp": "소스 IP",
     "reset": "초기화",
     "colTime": "시간",
@@ -1166,7 +1174,7 @@
     "filterEmptyTitle": "{label}: 이 범위에 기록이 없습니다",
     "filterNoRecords": "「{label}」은(는) 선택한 기간에 기록이 없습니다.",
     "filterHint": "위의 '전체'에서 다른 유형을 보거나 기간을 넓혀 보세요.",
-    "globalNoTasks": "글로벌 버전(workbuddy.ai)에는 **출석 / 고양이 여행 / 개학 시즌 / 야간 고양이 작업이 없습니다**. 업스트림이 이런 계정을 건너뛰고 요청을 보내지 않기 때문입니다(위험 관리). 크레딧은 일회성 trial에서만 제공됩니다.",
+    "globalNoTasks": "글로벌 버전(workbuddy.ai)에는 **출석 / 고양이 여행 / 개학 시즌 / 야간 고양이 작업이 없습니다**. 업스트림이 이런 계정을 건너뛰고 요청을 보내지 않기 때문입니다(위험 관리). 일일 크레딧은 주로 **활동 보고**(하루 약 30)에서 나오므로 끄지 마세요.",
     "globalKeepalive": "**연결 유지와 활동 보고는 정상 실행**되며 기록이 있으면 여기에 표시됩니다. 출석과 여행을 보려면 중국 버전으로 전환하세요.",
     "noTaskRecords": "자동 작업 기록이 없습니다. 업스트림의 출석 / 고양이 여행 / 활동 보고 / 연결 유지 결과는 컨테이너 로그에 출력되며 백엔드가 45초마다 수집해 장기 보관합니다(컨테이너 재생성에도 사라지지 않습니다).",
     "noTaskRecordsHint": "결과를 바로 보려면 오른쪽 위 '지금 수집'을 누르세요.",
@@ -1222,7 +1230,7 @@
     "schedulerKeepUpstream": "업스트림만 유지",
     "schedulerKeepPanel": "패널만 유지",
     "schedulerKeptUpstream": "중복 작업을 업스트림 스케줄러로 통일했습니다(패널 체크인/보상 꺼짐)",
-    "schedulerKeptPanel": "중복 작업을 패널 계획으로 통일했습니다(업스트림 체크인/활동 꺼짐)",
+    "schedulerKeptPanel": "중복 작업을 패널 계획으로 통일했습니다(업스트림 체크인 꺼짐, 활동 보고는 변경 없음)",
     "schedulerReloadPending": "업스트림 재로드 대기 중",
     "dailyRan": "오늘 실행됨",
     "dailyRunDone": "실행했습니다",
@@ -1284,7 +1292,9 @@
     "addHour": "시각 추가",
     "removeHour": "시각 삭제",
     "reportCountOutOfRange": "백엔드는 {min}~{max}개를 허용합니다. 현재 값이 범위를 벗어났습니다. 다시 선택하세요",
-    "schedulerKeepNote": "업스트림만 유지하면 업스트림의 체크인과 활동 보고가 다시 켜지고, 패널만 유지하면 꺼집니다."
+    "schedulerKeepNote": "업스트림만 유지하면 업스트림 체크인이 다시 켜지고, 패널만 유지하면 업스트림 체크인이 꺼집니다. 활동 보고는 패널에 대체 작업이 없어 건드리지 않습니다.",
+    "activityOffTitle": "업스트림 활동 보고가 꺼져 있습니다",
+    "activityOffDesc": "패널에는 활동 보고를 대체하는 작업이 없습니다. 글로벌 버전의 일일 크레딧(하루 약 30)과 중국 버전의 성장 보상이 여기에 의존하므로 아래에서 다시 켜세요."
   },
   "addAccount": {
     "title": "Tencent 계정 추가 · {realm}",

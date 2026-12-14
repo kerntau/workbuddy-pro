@@ -4,7 +4,7 @@
 
 **腾讯 CodeBuddy 账号池管理控制台与 OpenAI 兼容网关**
 
-**简体中文** &nbsp;·&nbsp; [English](./README.en.md) &nbsp;&nbsp;|&nbsp;&nbsp; [下载](https://github.com/kerntau/workbuddy-pro/releases/latest) &nbsp;·&nbsp; [更新日志](CHANGELOG.md) &nbsp;·&nbsp; [反馈](https://github.com/kerntau/workbuddy-pro/issues)
+**简体中文** &nbsp;·&nbsp; [English](README.en.md) &nbsp;&nbsp;|&nbsp;&nbsp; [下载](https://github.com/kerntau/workbuddy-pro/releases/latest) &nbsp;·&nbsp; [更新日志](CHANGELOG.md) &nbsp;·&nbsp; [反馈](https://github.com/kerntau/workbuddy-pro/issues)
 
 </div>
 
@@ -17,6 +17,8 @@
 - 用量统计、调用日志、可视化配置与备份。
 
 ## 快速开始
+
+服务器部署需要 Docker（部署 1 核 1G 起；**从源码一键更新建议 2 核 2G + SSD**，低配机优先用镜像模式更新）；Windows 桌面用户可直接用图形安装器。
 
 ### Windows
 

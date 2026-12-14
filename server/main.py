@@ -8,6 +8,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.staticfiles import NotModifiedResponse
 from starlette.exceptions import HTTPException as _StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
 
@@ -181,7 +182,7 @@ def _warn_if_exposed() -> None:
 
 app = FastAPI(
     title='Workbuddy Pro',
-    version='2.12.1',
+    version='2.12.5',
     lifespan=lifespan,
     # 生产环境默认关闭交互式文档与 OpenAPI 描述：
     # 它们会把管理接口全貌（路径、参数、结构）暴露给任何未认证访问者，
@@ -769,6 +770,23 @@ def _rsc_page_for(full_path: str) -> str | None:
     return f'/{stem}' if stem else '/'
 
 
+_HTML_STATIC_FILES = StaticFiles(check_dir=False)
+
+
+def _html_response(path: Path, request: Request):
+    # FileResponse emits validators but does not evaluate conditional requests.
+    # Reuse StaticFiles so unchanged HTML returns 304 without a response body.
+    response = _HTML_STATIC_FILES.file_response(path, path.stat(), request.scope)
+    # Starlette 1.3 handles weak/list ETags but not the wildcard form. `*`
+    # means "the representation exists"; a matching HTML file is therefore
+    # not modified for conditional GET purposes.
+    if response.status_code == 200:
+        inm = request.headers.get('if-none-match', '')
+        if any(tag.strip() == '*' for tag in inm.split(',')):
+            return NotModifiedResponse(response.headers)
+    return response
+
+
 def _frontend_response(target: Path, request: Request):
     """Authenticate management HTML before sending it to the browser."""
     public_pages = {'index.html', 'claim/index.html', 'claim.html',
@@ -777,16 +795,20 @@ def _frontend_response(target: Path, request: Request):
     if relative in {'login/index.html', 'login.html'}:
         return RedirectResponse(f'{config.BASE_PATH}/', status_code=302,
                                 headers={'Cache-Control': 'no-store'})
-    if target.suffix == '.html' and relative not in public_pages:
-        try:
-            security.current_user(request)
-        except HTTPException as exc:
-            if exc.status_code != 401:
-                raise
-            response = RedirectResponse(f'{config.BASE_PATH}/', status_code=302)
+    if target.suffix.lower() == '.html':
+        if relative not in public_pages:
+            try:
+                security.current_user(request)
+            except HTTPException as exc:
+                if exc.status_code != 401:
+                    raise
+                response = RedirectResponse(f'{config.BASE_PATH}/', status_code=302)
+                response.headers['Cache-Control'] = 'no-store'
+                return response
+            response = _html_response(target, request)
             response.headers['Cache-Control'] = 'no-store'
             return response
-        return FileResponse(target, headers={'Cache-Control': 'no-store'})
+        return _html_response(target, request)
     return FileResponse(target)
 
 
