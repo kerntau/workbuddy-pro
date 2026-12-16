@@ -20,6 +20,34 @@
 
 ---
 
+## [2.12.7] - 2026-12-16
+
+### 新增
+
+- **裸模型名跨域负载均衡（PR #536）**：新增「设置 → 上游 → 并发与熔断 → 跨域负载均衡」，支持 `off`（默认，裸模型名只走国内版）/ `merge`（国内与国际同名模型合池按权重均衡）/ `cn_first`（国内优先，国内全忙或冷却时溢出国际版）。显式 `cn:` / `global:` 前缀或 API 密钥页限定版本的密钥不受影响；上游补丁同步提供 `pool.cross_realm` 与 `WB2A_CROSS_REALM`。
+
+### 修复
+
+- **国际版积分只显示 100（#535）**：上一版过滤资源点包时只认复数 `credits`，但国际版 Bonus Pack 的单位是单数 `credit`，导致 27 个奖励包被全部丢弃。现在面板与上游同时接受 `credit` / `credits`，仍排除 `point` 资源点包。
+- **systemd 模式账号回填恒为空（#539）**：`journalctl -o short-iso-precise` 实际输出带主机名字段，旧正则匹配不上；现在兼容带/不带主机名两种格式。若 unit 把 stdout/stderr 重定向到文件，systemd 模式也会优先读取该文件，不再只依赖 journal。诊断提示里的环境变量改为 `WB2API_CHAT_LOG_FILE`。
+- **权限正确仍报数据库 disk I/O error（#538）**：部分文件系统（SMB/NFS、部分虚拟化盘）不支持 SQLite WAL，`PRAGMA journal_mode=WAL` 会直接失败。现在自动降级为 DELETE journal 模式继续启动，并在错误说明里提示改用本地盘或命名卷。
+
+---
+
+## [2.12.6] - 2026-12-15
+
+### 新增
+
+- **按 key 查询用量明细（#531）**：新增 `GET /api/keys/{id}/usage`，直接返回单把密钥的额度、已用与剩余（`remaining_credit` / `remaining_tokens` / `daily_remaining_tokens`），不必再拉全量密钥列表；`GET /api/logs` 支持 `from` / `to`（epoch 秒）时间窗，与现有 `key_id` 筛选叠加。
+
+### 修复
+
+- **资源点包被算进积分余额（#534）**：账单里的「Buddy AI体验版资源点包」（`CapacityUnit=point`，15000）被当作对话积分累加，面板余额比实际多 15000。现在只统计 `CapacityUnit=credits` 的套餐（字段缺失按 credits 兼容），到期列表也同步过滤。
+- **`socks5://` 被当成 `socks5h://` 远端解析 DNS（#503）**：线路上填 `socks5://` 时，网关之前把域名交给 SOCKS5 代理解析，代理远端 DNS 不可用时 curl 能通、网关却失败。现在 `socks5://` 在本机解析目标 IP 后再交给代理，`socks5h://` 才远端解析；TLS 的 SNI 与证书校验仍使用原始域名。
+- **可关闭稳定设备头做 A/B（#516）**：上游配置新增 `upstream.device_headers`（默认 `hub`；设为 `off` 时不再注入 `X-Machine-ID` / `X-Session-ID`，也可用 `WB2A_DEVICE_HEADERS=off`），用于排查设备头是否与上游批量作废相关。
+
+---
+
 ## [2.12.5] - 2026-12-12
 
 ### 新增
