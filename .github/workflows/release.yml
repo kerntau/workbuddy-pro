@@ -28,7 +28,7 @@ on:
         required: true
         type: string
       build_images:
-        description: '同时构建并推送 Docker 镜像（可选）'
+        description: '手动触发时同时构建并推送 Docker 镜像（推 tag 时自动构建）'
         required: false
         default: false
         type: boolean
@@ -414,7 +414,7 @@ jobs:
       - name: 解析镜像名
         # GHCR 要求仓库名全小写，而 repository_owner 可能含大写。
         # build-push-action 的 tags 里没法做大小写转换，先在这里算好。
-        if: inputs.build_images == true
+        if: github.event_name == 'push' || inputs.build_images == true
         id: image
         run: |
           IMAGE="ghcr.io/${{ github.repository }}"
@@ -430,17 +430,17 @@ jobs:
       - name: 设置 QEMU
         # 跨架构构建 arm64 层需要它：runner 是 amd64，模拟出 arm64 执行环境
         continue-on-error: true
-        if: github.event_name == 'push' || inputs.tag != ''
+        if: github.event_name == 'push' || inputs.build_images == true
         uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
 
       - name: 设置 Buildx
         continue-on-error: true
-        if: github.event_name == 'push' || inputs.tag != ''
+        if: github.event_name == 'push' || inputs.build_images == true
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: 登录 GHCR
         continue-on-error: true
-        if: github.event_name == 'push' || inputs.tag != ''
+        if: github.event_name == 'push' || inputs.build_images == true
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
@@ -449,7 +449,7 @@ jobs:
 
       - name: 解析上游镜像名
         # GHCR 仓库名必须全小写（与上面管理端镜像同理）
-        if: steps.pack.outputs.has_upstream == '1' && (github.event_name == 'push' || inputs.tag != '')
+        if: steps.pack.outputs.has_upstream == '1' && (github.event_name == 'push' || inputs.build_images == true)
         id: upstream_image
         run: |
           IMAGE="ghcr.io/${{ github.repository_owner }}/workbuddy2api"
@@ -458,7 +458,7 @@ jobs:
       - name: 构建并推送上游镜像（amd64 + arm64）
         # 与管理端镜像同属**附属产物**：推不上去只影响这一步，发布结果不受牵连。
         continue-on-error: true
-        if: steps.pack.outputs.has_upstream == '1' && (github.event_name == 'push' || inputs.tag != '')
+        if: steps.pack.outputs.has_upstream == '1' && (github.event_name == 'push' || inputs.build_images == true)
         id: build_upstream
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
@@ -487,7 +487,7 @@ jobs:
         # 创建，很容易被误读成「发版失败」。加 continue-on-error 后，镜像推不上去
         # 只影响这一步，发布结果不受牵连。
         continue-on-error: true
-        if: github.event_name == 'push' || inputs.tag != ''
+        if: github.event_name == 'push' || inputs.build_images == true
         id: build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
