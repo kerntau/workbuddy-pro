@@ -12,6 +12,7 @@ from starlette.staticfiles import NotModifiedResponse
 from starlette.exceptions import HTTPException as _StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
 
+import hashlib
 import json
 import logging
 
@@ -20,15 +21,15 @@ from .iputil import client_ip
 from .stdio_utf8 import force_utf8_stdio
 from .routers import (
     accounts, accountrisk as accountrisk_router, anthropic, auth, balance, gateway, keys, logs,
-    maintenance, models,
+    maintenance, media, models,
     playground,
     pgsync as pgsync_router, redpackets, responses, security as security_router,
-    proxies, settings, stats, system, tap as tap_router, tokens, upstreams,
+    proxies, settings, stats, studio, system, tap as tap_router, tokens, upstreams,
     watchdog as watchdog_router,
 )
 from .services import (
     accountlog, accountrisk, autoupdate, cooling, dailyplan, dbmaintenance, gatewaycors,
-    modelrecovery, pgsync, renew, speedhealth, tasklog, taskrun, watchdog,
+    globalinit, modelrecovery, pgsync, renew, speedhealth, tasklog, taskrun, watchdog,
 )
 
 # 最早时刻把标准输出/错误钉成 UTF-8：Windows 中文区域默认按 cp936 编码，日志里
@@ -58,8 +59,11 @@ async def lifespan(app: FastAPI):
         # 完整 traceback（实测 150 行框架栈），见 exit_on_startup_failure 的说明。
         logsetup.exit_on_startup_failure(exc)
     try:
+        # 视频 abandoned task 的对账与 TTL 不能依赖客户端继续轮询。
+        media.start_scheduler()
         yield
     finally:
+        media.stop_scheduler()
         await _stop_services()
 
 
@@ -98,6 +102,8 @@ def _start_services() -> None:
     # 强制冷却到期清理：manual_disabled 不会随 until 自动消失，不清理会让
     # 定时冷却变成永久停用（见 services/cooling.py）。
     cooling.start_scheduler()
+    # 国际版 14017 未激活冷却自愈巡检：无 14017 条目时零出站开销（见 services/globalinit.py）。
+    globalinit.start_scheduler()
     modelrecovery.start_scheduler()
     speedhealth.start_scheduler()
     # 每日任务计划（签到 / 领奖 / 做任务）：管理端自己的调度器，把「一键」动作
@@ -124,6 +130,7 @@ async def _stop_services() -> None:
     taskrun.stop_scheduler()
     renew.stop_scheduler()
     cooling.stop_scheduler()
+    globalinit.stop_scheduler()
     modelrecovery.stop_scheduler()
     speedhealth.stop_scheduler()
     dailyplan.stop_scheduler()
@@ -182,7 +189,7 @@ def _warn_if_exposed() -> None:
 
 app = FastAPI(
     title='Workbuddy Pro',
-    version='2.12.8',
+    version='2.12.13',
     lifespan=lifespan,
     # 生产环境默认关闭交互式文档与 OpenAPI 描述：
     # 它们会把管理接口全貌（路径、参数、结构）暴露给任何未认证访问者，
@@ -596,6 +603,11 @@ app.include_router(system.router)
 app.include_router(models.router)
 app.include_router(playground.router)
 app.include_router(gateway.router)
+# 图片生成/编辑与视频任务代理：复用 gateway 的鉴权、限流、分组路由与记账。
+app.include_router(media.router)
+# 模型中心里的「生图台 / 生视频台」：管理员登录态直连上游的媒体端点 + 提示词优化，
+# 供还没建密钥时先试（与聊天测试台同一形态，不作为对外入口）。
+app.include_router(studio.router)
 # 余额协议（/api/usage/token/ 与 /api/status）：客户端面板据此显示剩余额度
 app.include_router(balance.router)
 # Anthropic Messages API 兼容层（/v1/messages）——给只认该协议的客户端用
@@ -666,11 +678,14 @@ async def cache_headers(request: Request, call_next):
     response.headers.setdefault(
         'Content-Security-Policy',
         "default-src 'self'; "
-        "img-src 'self' data: blob:; "
+        "img-src 'self' data: blob: https://*.myqcloud.com; "
+        # 生成结果（图片 / 视频）是腾讯云存储上的签名直链：预览、播放与下载都由
+        # 浏览器直连，成品的字节不经过面板转发（面板的出口流量要花钱）。
+        "media-src 'self' blob: https://*.myqcloud.com; "
         "font-src 'self' data:; "
         "style-src 'self' 'unsafe-inline'; "
         "script-src 'self' 'unsafe-inline'; "
-        "connect-src 'self'; "
+        "connect-src 'self' https://*.myqcloud.com; "
         "frame-ancestors 'none'; "
         "base-uri 'self'; "
         "form-action 'self'",
@@ -773,10 +788,37 @@ def _rsc_page_for(full_path: str) -> str | None:
 _HTML_STATIC_FILES = StaticFiles(check_dir=False)
 
 
+def _html_etag(path: Path) -> str:
+    """HTML 页面的 ETag 必须由内容决定，不能沿用 Starlette 的 mtime + size。
+
+    FileResponse 默认按 md5("<st_mtime>-<st_size>") 生成 ETag。但发布包里的文件
+    mtime 会被归一化（常见为 1970-01-01），而每次升级 HTML 只是换了等长的 chunk
+    哈希、字节数也不变 —— 于是新旧版本的 ETag 完全相同。浏览器升级后带着旧 ETag
+    来校验，服务端照样回 304，浏览器继续使用旧 HTML；旧 HTML 引用的 chunk 已被新
+    版本删掉，前端随即报 chunk 加载失败 / client-side exception（白屏）。
+    改用内容哈希后，只要页面内容变了 ETag 一定跟着变。
+    """
+    return f'"{hashlib.md5(path.read_bytes(), usedforsecurity=False).hexdigest()}"'
+
+
 def _html_response(path: Path, request: Request):
     # FileResponse emits validators but does not evaluate conditional requests.
     # Reuse StaticFiles so unchanged HTML returns 304 without a response body.
-    response = _HTML_STATIC_FILES.file_response(path, path.stat(), request.scope)
+    stat = path.stat()
+    etag = _html_etag(path)
+    # 先按无条件请求拿到完整的 200 响应，再把校验器换成内容 ETag、去掉不可信的
+    # Last-Modified（发布包里是 1970），最后按新校验器重新判断 304。
+    unconditional = dict(request.scope)
+    unconditional['headers'] = [
+        (key, value) for key, value in request.scope.get('headers', ())
+        if key.lower() not in (b'if-none-match', b'if-modified-since')
+    ]
+    response = _HTML_STATIC_FILES.file_response(path, stat, unconditional)
+    response.headers['etag'] = etag
+    if 'last-modified' in response.headers:
+        del response.headers['last-modified']
+    if response.status_code == 200 and _HTML_STATIC_FILES.is_not_modified(response.headers, request.headers):
+        return NotModifiedResponse(response.headers)
     # Starlette 1.3 handles weak/list ETags but not the wildcard form. `*`
     # means "the representation exists"; a matching HTML file is therefore
     # not modified for conditional GET purposes.

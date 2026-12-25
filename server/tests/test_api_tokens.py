@@ -66,11 +66,15 @@ class ApiTokenTest(unittest.TestCase):
     def setUp(self) -> None:
         # 令牌校验失败会走按 IP 的失败计数（防爆破）。用例里会刻意发坏令牌，
         # 必须每次清干净，否则后面的登录会被自己锁掉（429）。
+        self._orig_checkin_delay = (config.CHECKIN_DELAY_MIN_SECONDS,
+                                    config.CHECKIN_DELAY_MAX_SECONDS)
+        config.CHECKIN_DELAY_MIN_SECONDS = config.CHECKIN_DELAY_MAX_SECONDS = 0
         security._fail.clear()
         security._user_fail.clear()
         self.c.cookies.clear()
 
     def tearDown(self) -> None:
+        config.CHECKIN_DELAY_MIN_SECONDS, config.CHECKIN_DELAY_MAX_SECONDS = self._orig_checkin_delay
         security._fail.clear()
         security._user_fail.clear()
         self.c.cookies.clear()
@@ -267,6 +271,11 @@ class WriteEndpointScopeMatrixTest(unittest.TestCase):
     # 服务级 / 不可逆 / 能提权或抹痕迹的动作，只对**会话**开放。
     SESSION_ONLY = {
         'DELETE /api/accounts/{filename}',
+        # 批量删除账号（issue #553）：与单账号删除同级（不可逆、删凭证），只对会话开放。
+        'POST /api/accounts/batch-delete',
+        # 切换 WorkBuddy 桌面端登录态：会覆盖宿主桌面端会话（凭据落盘），只对会话开放。
+        'POST /api/accounts/{filename}/switch-desktop',
+        'POST /api/accounts/{filename}/switch-desktop/restore',
         'DELETE /api/system/update-status',   # 清除更新结果与日志：属于「抹掉痕迹」类
         'DELETE /api/security/rules/{rule_id}',
         'DELETE /api/tokens/{token_id}',
@@ -280,6 +289,11 @@ class WriteEndpointScopeMatrixTest(unittest.TestCase):
         'POST /api/security/logs/clear',
         'POST /api/security/rules',
         'POST /api/sessions/revoke',
+        # Studio 会真实消耗积分，且 Cookie 写接口不接受管理 API Token。
+        'POST /api/studio/optimize-prompt',
+        'POST /api/studio/images',
+        'POST /api/studio/images/edits',
+        'POST /api/studio/videos',
         'POST /api/settings/upstream',
         # 数据库压缩会重建整库并短暂占锁（可用性动作），与 pgsync 恢复同级；
         # 2026-11-28 审查：只接受会话管理员。

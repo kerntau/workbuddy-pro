@@ -9,6 +9,7 @@ import logging
 import shutil
 import time
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 
 from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, Request, UploadFile
@@ -17,10 +18,10 @@ from fastapi.responses import StreamingResponse
 from .. import config, db, security, upstreamsvc
 from ..iputil import client_ip
 from ..services import (
-    accountcache, accountorder, credits as creditsvc, dailyplan, grouppool,
+    accountcache, accountorder, credits as creditsvc, dailyplan, desktopswitch, globalinit, grouppool,
     modelcatalog, reload, renew, speedhealth, tasklog, taskrun, tencent, wb2api,
 )
-from ..services.realm import realm_of, supports_checkin
+from ..services.realm import realm_of, supports_compensation
 from ..services import taskpacing
 
 logger = logging.getLogger('workbuddy.accounts')
@@ -232,8 +233,32 @@ async def upload_accounts(
                     tencent._atomic_write_json(path, saved)
                     if not existed:
                         db.record_account_added(account['uid'], auth_dir)
+                    # 国际版账号导入后自动完成地区注册激活 + 领取 trial（非阻断：失败不回滚导入）。
+                    init_summary: dict | None = None
+                    if config.GLOBAL_AUTO_INIT and realm_of(saved.get('auth') or {}) == 'global':
+                        try:
+                            init_auth = globalinit.auth_dict_from_raw(
+                                saved, auth_dir, is_default_group=bool(group.get('is_default')))
+                            init_summary = await tencent.init_global_account(
+                                init_auth, auto_detect=True)
+                            if init_summary.get('ok'):
+                                creditsvc.invalidate(account['uid'])
+                        except Exception:  # noqa: BLE001
+                            logger.warning('导入国际版账号自动初始化异常 uid=%s',
+                                           account['uid'][:8], exc_info=True)
+                            init_summary = {
+                                'ok': False,
+                                'registered': False,
+                                'trial_claimed': False,
+                                'region': '',
+                                'region_source': '',
+                                'activated': False,
+                                'message': '自动初始化失败',
+                            }
                     reload.request_reload_or_restart(account['uid'], upstream=_reload_target(group))
-                    item = {'file': filename, 'uid': account['uid'], 'updated': existed}
+                    item: dict = {'file': filename, 'uid': account['uid'], 'updated': existed}
+                    if init_summary is not None:
+                        item['init'] = init_summary
                     uploaded.append(item)
                     (overwritten if existed else added).append(item)
                 except tencent.AccountExistsError as exc:
@@ -486,6 +511,15 @@ def _reload_target(group: dict) -> dict | None:
     return None if group.get('is_default') else group
 
 
+@router.get('/desktop-status')
+def account_desktop_status(user: dict = Depends(security.require_session_admin)) -> dict:
+    """桌面端登录态状态：是否挂载、是否可写、当前登录 uid、是否可切回。
+
+    前端据此决定是否显示切换按钮 / 引导挂载 / 显示切回图标。只读，不改任何文件。
+    """
+    return {'ok': True, **desktopswitch.desktop_status()}
+
+
 @router.get('/proxies')
 def available_proxies(user: dict = Depends(security.current_user)) -> dict:
     return {'routes': sorted(config.proxy_routes()), 'default': config.DEFAULT_ACCOUNT_PROXY}
@@ -546,6 +580,81 @@ async def account_set_weight(
     _invalidate_account_cache(group)
     scheduled = reload.request_restart(_reload_target(group))
     return {'ok': True, **result, 'reload_triggered': scheduled}
+
+
+@router.post('/accounts/{filename}/switch-desktop')
+async def account_switch_desktop(
+    filename: str,
+    request: Request,
+    body: dict = Body(default={}),
+    upstream_id: int | None = Query(None),
+    user: dict = Depends(security.require_session_admin),
+) -> dict:
+    """把该账号切换到 WorkBuddy 桌面端登录态（顶掉桌面端当前登录的账号）。
+
+    与账号池无关：改的是桌面端 ~/.workbuddy 的登录会话文件，让桌面 App 通过
+    fs.watch 自动重载到这个账号。账号文件一个字节都不改，所以不动本端缓存、
+    也不重载上游容器；桌面端的刷新走 CDP（端口 WB_DESKTOP_CDP_PORT，默认 9351）。
+
+    这是高危操作（会覆盖真人正在用的桌面登录态），因此要求会话管理员、
+    禁止 API Token 调用（安全理由同导出 / 导入）。
+    """
+    group = _group(upstream_id)
+    auth_dir = _require_dir(group)
+    try:
+        raw = wb2api.read_account_file_any(filename, auth_dir)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail='账号文件不存在') from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    product = str(body.get('product') or '').strip().lower() or None
+    if product not in (None, 'cn', 'global'):
+        raise HTTPException(status_code=400, detail='product 只能是 cn / global')
+    try:
+        result = desktopswitch.switch_account(
+            raw, product=product, do_reload=body.get('reload', True) is not False,
+        )
+    except desktopswitch.DesktopSwitchError as exc:
+        # 桌面端目录不存在 / 不可写（Docker、沙箱、非 macOS）都在这里给出明确提示。
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    ip = client_ip(request)
+    security.audit(user, 'switch_desktop_account', filename,
+                   f"product={result['product']} uid={result['uid']} 来源 {ip}", ip=ip)
+    return {'ok': True, **result}
+
+
+@router.post('/accounts/{filename}/switch-desktop/restore')
+async def account_switch_desktop_restore(
+    filename: str,
+    request: Request,
+    body: dict = Body(default={}),
+    upstream_id: int | None = Query(None),
+    user: dict = Depends(security.require_session_admin),
+) -> dict:
+    """把 WorkBuddy 桌面端切回切换前的原账号（恢复整份备份 .info）。"""
+    group = _group(upstream_id)
+    auth_dir = _require_dir(group)
+    try:
+        raw = wb2api.read_account_file_any(filename, auth_dir)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail='账号文件不存在') from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    product = str(body.get('product') or '').strip().lower() or None
+    if product not in ('cn', 'global'):
+        raise HTTPException(status_code=400, detail='product 只能是 cn / global')
+    try:
+        result = desktopswitch.restore_account(
+            product, do_reload=body.get('reload', True) is not False,
+        )
+    except desktopswitch.DesktopSwitchError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    ip = client_ip(request)
+    security.audit(user, 'restore_desktop_account', filename,
+                   f"product={product} uid={result['uid']} 来源 {ip}", ip=ip)
+    return {'ok': True, **result}
 
 
 @router.post('/accounts/skip-tasks')
@@ -1115,22 +1224,19 @@ async def auth_poll(
         'proxy': result.get('proxy', ''),
     }
 
-    # 国际版：先做地区注册（未注册会导致后续聊天报 14017）
+    # 国际版：地区检测/提交 → overseas/user/register 激活 → 领取一次性 trial。
+    # 此前提交地区后漏掉了二次 overseas/user/register 激活，且未选地区时不尝试自动检测，
+    # 导致新号仍报 14017；这里统一走 init_global_account，失败不阻断落盘。
     region_msg = ''
     if realm_of_result == 'global':
-        if region:
-            ok_r, region_msg = await tencent.submit_region(auth_probe, region)
-        else:
-            done, why = await tencent.registration_status(auth_probe)
-            if not done:
-                region_msg = '尚未完成地区注册，请在弹窗中选择地区后重试（否则聊天会报 14017）'
-        # 注册完成后再领一次性 trial（失败不阻断，已领过按幂等）
-        if region_msg == '' or region_msg.startswith('地区已提交'):
-            ok_t, trial_msg = await tencent.claim_trial(auth_probe)
-            if ok_t:
-                region_msg = f'{region_msg}；{trial_msg}'.strip('；')
+        init_res = await tencent.init_global_account(
+            auth_probe,
+            region=region,
+            auto_detect=config.GLOBAL_AUTO_INIT,
+        )
+        region_msg = str(init_res.get('message') or '')
 
-    # 自动签到（幂等，不阻断落盘）。国际版无签到体系，checkin 会直接跳过
+    # 自动签到（幂等，不阻断落盘）。CN 与 global 都支持，按账号 realm 选端点与请求头
     code, message = await tencent.checkin(auth_probe, realm_of_result)
     db.add_checkin_log(
         str(result.get('uid', '')), str(result.get('nickname', '')),
@@ -1510,6 +1616,10 @@ def _auth_dict(raw: dict, directory: Path | None = None) -> dict:
     """
     acct = raw.get('account') or {}
     auth = raw.get('auth') or {}
+    try:
+        expires_at = int(auth.get('expiresAt') or 0)
+    except (TypeError, ValueError):
+        expires_at = 0
     return {
         '_risk_auth_dir': str(directory or config.AUTH_DIR),
         'access_token': auth.get('accessToken', ''),
@@ -1521,6 +1631,9 @@ def _auth_dict(raw: dict, directory: Path | None = None) -> dict:
         'device_token': str(raw.get('device_token') or ''),
         'proxy': str(raw.get('proxy') or ''),
         'proxy_session': str(raw.get('proxy_session') or ''),
+        # 本地过期时刻：积分查询据此区分「令牌过期后的预期 401」与「被上游作废」
+        # （issue #546）。与列表的 is_expired 同口径。
+        'expires_at': expires_at,
     }
 
 
@@ -1544,6 +1657,20 @@ async def account_checkin(filename: str, upstream_id: int | None = Query(None),
     token = auth.get('accessToken', '')
     uid = str(acct.get('uid', ''))
     nickname = str(acct.get('nickname', ''))
+
+    # 单号签到同样不向已禁用/失效账号发请求：它们需要的是重新登录或解除限制，
+    # 不是拿旧 Token 反复换一个 401。找不到状态元数据时保守放行，沿用旧行为。
+    try:
+        metas = await _checkin_account_metas(group, base_dir)
+        base_name = (filename[:-len(wb2api.DISABLED_SUFFIX)]
+                     if filename.endswith(wb2api.DISABLED_SUFFIX) else filename)
+        names = {filename, base_name, base_name + wb2api.DISABLED_SUFFIX}
+        meta = next((a for a in metas if a.get('file') in names), {})
+    except Exception:  # noqa: BLE001
+        meta = {}
+    blocked = _checkin_block_reason(meta)
+    if blocked:
+        return {'code': -2, 'message': blocked, 'skipped': True, 'inactive': True}
 
     if not token:
         db.add_checkin_log(uid, nickname, 'manual', False, None, '该账号无有效 accessToken')
@@ -1576,7 +1703,7 @@ async def account_checkin(filename: str, upstream_id: int | None = Query(None),
         'proxy': str(raw.get('proxy') or ''),
     }, realm_of(auth))
     # 0 = 签到成功；10001 = 今日已签到，同样视为成功；
-    # -2 = 该版本无签到体系（国际版），不是失败，也不该记成失败
+    # -2 = 该版本不支持签到（保留给未来未知 realm），不是失败
     ok = code in (0, 10001)
     db.add_checkin_log(uid, nickname, 'manual', ok, code, message)
 
@@ -1811,17 +1938,18 @@ async def refresh_all_credits(
 
 
 def _checkin_semaphore() -> asyncio.Semaphore:
-    """限制签到并发数：太高容易触发腾讯风控，太低又会拖到前端超时。"""
+    """保留并发硬上限（默认 1）；真正的错峰由 taskpacing 的最小间隔保证。"""
     return asyncio.Semaphore(config.CHECKIN_CONCURRENCY)
 
 
-# 批量签到的退避序列（issue #256）：上游偶发 `10001 签到失败，请稍后重试`，
-# 隔几秒单号重试即可成功。5s + 15s 总等待 20s，仍在面板 60s 超时内。
-_CHECKIN_RETRY_DELAYS = (5.0, 15.0)
+# 软拒绝不再自动重试：code -3 来自「10001 签到失败，请稍后重试」，也可能是
+# 风控软拒绝，无法仅凭业务码区分。自动 5s/15s 连打会把一次可疑请求放大成三次；
+# 改为如实报失败，由用户稍后手动重试（或等下一轮定时任务）。
+_CHECKIN_RETRY_DELAYS: tuple[float, ...] = ()
 
 
 async def _checkin_with_retry(payload: dict, realm) -> tuple[int, str]:
-    """执行签到；仅对 -3（上游瞬时拒绝）按 5s/15s 退避重试。"""
+    """执行一次签到；保留函数名给现有调用/tests，遇到软拒绝不自动追打。"""
     code, message = await tencent.checkin(payload, realm)
     for delay in _CHECKIN_RETRY_DELAYS:
         if code != -3:
@@ -1829,6 +1957,48 @@ async def _checkin_with_retry(payload: dict, realm) -> tuple[int, str]:
         await asyncio.sleep(delay)
         code, message = await tencent.checkin(payload, realm)
     return code, message
+
+
+def _checkin_block_reason(acc: dict) -> str:
+    """账号当前不可签到的本地原因；空串表示可以请求。
+
+    这些状态来自账号池/上游状态，不是本次签到产生的失败，因此批量里按
+    skipped 处理、不写入签到失败日志，更不能再拿失效 Token 去打上游。
+    处于 cooling 但登录态仍有效的账号不拦截：签到本身可能帮助积分恢复。
+    """
+    if acc.get('disabled_by_panel'):
+        return '账号已在本面板临时禁用，已跳过签到'
+    if acc.get('manual_disabled'):
+        return '账号已被手动停用，已跳过签到'
+    if acc.get('disabled'):
+        return '账号已被系统禁用或上游限制，已跳过签到'
+    if acc.get('needs_relogin') or acc.get('invalid_reason'):
+        return '账号登录态已失效，请重新登录后再签到'
+    if acc.get('is_expired'):
+        return '账号登录令牌已过期，已跳过签到'
+    return ''
+
+
+async def _checkin_account_metas(group: dict, base_dir: Path) -> list[dict]:
+    """读账号列表并合并上游运行时状态（disabled/manual_disabled/needs_relogin）。
+
+    list_auth_accounts 只读文件，不含 /status 的运行时字段；不合并的话
+    _checkin_block_reason 在生产里看不到上游禁用/手动停用状态，会拿作废
+    Token 继续打签到接口。状态查询失败不影响本地字段判断。
+    """
+    accounts = wb2api.list_auth_accounts(base_dir)
+    try:
+        if upstreamsvc.uses_local_group_pool(group):
+            status = grouppool.group_pool_status(group)
+        else:
+            status = await wb2api.get_status(
+                base_url=group['base_url'],
+                api_key=upstreamsvc.forward_api_key(group),
+            )
+        wb2api.merge_pool_status(accounts, status)
+    except Exception:  # noqa: BLE001
+        pass
+    return accounts
 
 
 @router.post('/accounts/checkin-all')
@@ -1839,12 +2009,15 @@ async def checkin_all(upstream_id: int | None = Query(None),
     上游的自动签到只在失败时打日志、成功静默，且没有可触发的 HTTP 接口；
     这里用管理端自己的签到实现补齐「可手动触发 + 可追溯」。
 
-    并发执行（上限见 WB_CHECKIN_CONCURRENCY）：逐个 await 时，
-    几十个账号叠加腾讯 RPC 耗时会超过前端 60 秒超时——前端报失败、
-    后端却还在跑，用户容易重复点击。并发后总耗时约等于最慢的单个账号。
+    安全节奏优先：真实请求串行，相邻账号之间随机等待
+    WB_CHECKIN_DELAY_MIN_SECONDS..WB_CHECKIN_DELAY_MAX_SECONDS（默认 5..15 秒）。
+    官方桌面端是一台设备一个账号、由用户逐次触发；旧版一次扇出 5 个并发、
+    多号在 1~2 秒内集中签到，是显著的多账号行为聚类。前端批量请求已同步延长
+    超时，不再用「并发换 60 秒内返回」。
     """
-    base_dir = _require_dir(_group(upstream_id))
-    accounts = wb2api.list_auth_accounts(base_dir)
+    group = _group(upstream_id)
+    base_dir = _require_dir(group)
+    accounts = await _checkin_account_metas(group, base_dir)
     done_today = db.checkin_done_since(_today_start())
     sem = _checkin_semaphore()
 
@@ -1858,6 +2031,12 @@ async def checkin_all(upstream_id: int | None = Query(None),
         if acc.get('skip_tasks'):
             return {'nickname': nickname, 'ok': False, 'skipped': True,
                     'skip_tasks': True, 'message': '已设置不参与定时任务，已跳过'}
+        # 禁用/失效账号不发请求：拿已作废 Token 打签到只会多出 401 与风控噪音。
+        # 这类账号与「不支持签到」一样是跳过，不计入 total、不写签到失败日志。
+        blocked = _checkin_block_reason(acc)
+        if blocked:
+            return {'nickname': nickname, 'ok': False, 'skipped': True,
+                    'inactive': True, 'code': -2, 'message': blocked}
         try:
             raw = wb2api.read_account_file(filename, base_dir)
             auth = raw.get('auth') or {}
@@ -1872,9 +2051,10 @@ async def checkin_all(upstream_id: int | None = Query(None),
             db.add_checkin_log(uid, nickname, 'manual-batch', False, None, msg)
             return {'nickname': nickname, 'ok': False, 'message': msg}
 
-        # 国际版没有签到体系：直接跳过（不记失败，也不打上游请求）
-        if not supports_checkin(realm_of(auth)):
-            msg = '国际版无签到体系，已跳过'
+        # 不支持签到的账号（如企业账号）直接跳过：不记失败，也不打上游请求。
+        # CN 与 global 的个人账号现在都支持签到（见 realm.supports_checkin）。
+        if acc.get('checkin_supported') is False:
+            msg = '该账号不支持签到，已跳过'
             db.add_checkin_log(uid, nickname, 'manual-batch', False, -2, msg)
             return {'nickname': nickname, 'ok': False, 'skipped': True,
                     'code': -2, 'message': msg}
@@ -1888,8 +2068,7 @@ async def checkin_all(upstream_id: int | None = Query(None),
 
         async with sem:
             # 传完整 auth dict：billing 域要带 X-User-Id 等身份头
-            # 瞬时 10001（上游短时限流）在 sem 内退避重试：放掉信号量再睡会让
-            # 其他账号涌入，重新制造并发峰值（issue #256）。
+            # 软拒绝 -3 只上报不自动追打（见 _CHECKIN_RETRY_DELAYS 注释）。
             code, message = await _checkin_with_retry({
                 '_risk_auth_dir': str(base_dir),
                 'access_token': token,
@@ -1909,11 +2088,12 @@ async def checkin_all(upstream_id: int | None = Query(None),
         needs_request=lambda a: (a.get('uid') not in done_today
                                  and a.get('checkin_supported') is not False
                                  and not a.get('skip_tasks')
-                                 and not a.get('invalid_reason')),
+                                 and not _checkin_block_reason(a)),
+        min_bounds=config.checkin_delay_bounds(),
     )
     # 两类账号都不进 `total` 分母，各自单独报数：
-    #   · skipped：国际版没有签到体系，既不会成功也不是失败。算进 total 会显示成
-    #     「5/6 成功」，用户以为漏签了一个号、反复去点——而它永远是「已跳过」。
+    #   · skipped：账号不支持签到（如企业账号），或当前已禁用/失效。既不会成功
+    #     也不是本次失败；算进 total 会显示成「5/6 成功」，诱导用户反复去点。
     #   · already：今日已签到，本次压根没打上游。算进 total 会把「无需重复」说成
     #     「刚签成功」，用户会以为这次点击真的又签了一次。
     # 于是 total 的含义收敛成「本次真正发起并需要结果的账号数」，
@@ -1925,14 +2105,16 @@ async def checkin_all(upstream_id: int | None = Query(None),
     if succeeded or already:
         # 有账号的「今日已签到」变化了：列表缓存作废（issue #444）。
         _invalidate_account_cache(_group(upstream_id))
-    # 「不参与定时任务」是用户显式设置，不是「国际版不适用」：单列一项，
-    # 否则界面那句「另有 N 个账号不适用：国际版无签到体系」会把它们算进去。
+    # 「不参与定时任务」是用户显式设置，不是「账号不支持签到」：单列一项，
+    # 否则界面那句「另有 N 个账号不支持签到」会把它们算进去。
     skip_tasks_n = sum(1 for r in results if r.get('skip_tasks'))
+    inactive_n = sum(1 for r in results if r.get('inactive'))
     return {
         'total': len(attempted),
         'succeeded': succeeded,
         'already': len(already),
-        'skipped': len(results) - len(applicable) - skip_tasks_n,
+        'skipped': len(results) - len(applicable) - skip_tasks_n - inactive_n,
+        'inactive': inactive_n,
         'skip_tasks': skip_tasks_n,
         'results': list(results),
     }
@@ -2368,7 +2550,8 @@ def upstream_logs(limit: int = 200, user: dict = Depends(security.current_user))
 @router.post('/accounts/{filename}/test')
 async def account_test(filename: str, upstream_id: int | None = Query(None),
                        user: dict = Depends(security.require_admin)) -> dict:
-    base_dir = _require_dir(_group(upstream_id))
+    group = _group(upstream_id)
+    base_dir = _require_dir(group)
     raw = _load(filename, base_dir)
     acct = raw.get('account') or {}
     auth = raw.get('auth') or {}
@@ -2384,6 +2567,14 @@ async def account_test(filename: str, upstream_id: int | None = Query(None),
         'device_token': str(raw.get('device_token') or ''),
         'proxy': str(raw.get('proxy') or ''),
     })
+    if ok:
+        # 测活成功 = 这个令牌能正常打到上游，「登录态被作废」不成立：清掉
+        # 需重登标记，重登队列里点「ping 测试」后账号能立即离开队列（#546）。
+        try:
+            creditsvc.clear_session_dead(str(acct.get('uid') or ''))
+        except Exception:  # noqa: BLE001
+            pass
+        _invalidate_account_cache(group)
     return {'ok': ok, 'message': message}
 
 
@@ -2580,6 +2771,12 @@ async def _refresh_one_token(filename: str, base_dir: Path) -> dict:
         return {'ok': False,
                 'message': f'{message}，但写入账号文件失败：{exc}（有效期未保存）',
                 'nickname': nickname, 'uid': uid, 'expires_at': None}
+    # 刷新成功证明 refreshToken 仍有效、会话已恢复：清掉「登录态失效（需重登）」
+    # 标记（issue #546），否则账号已经能用、列表却还挂着旧徽章。
+    try:
+        creditsvc.clear_session_dead(uid)
+    except Exception:  # noqa: BLE001
+        pass
     return {'ok': True, 'message': message, 'nickname': nickname,
             'uid': uid, 'expires_at': fields.get('expires_at')}
 
@@ -2790,6 +2987,10 @@ async def claim_compensation_all(upstream_id: int | None = Query(None),
             'proxy': str(raw.get('proxy') or ''),
         }
         realm = realm_of(auth)
+        # 活动补偿仅国内版有；国际版连状态查询都不发（签到放开后仍必须跳过）。
+        if not supports_compensation(realm):
+            return {'nickname': nickname, 'status': 'skipped', 'credit': 0,
+                    'message': '国际版无此活动，已跳过'}
         async with sem:
             ok, data, _msg = await tencent.compensation_status(self_auth, realm)
             if ok and tencent.compensation_already_claimed(data):
@@ -2800,7 +3001,7 @@ async def claim_compensation_all(upstream_id: int | None = Query(None),
 
     results = await taskpacing.run_accounts(
         'compensation', accounts, one,
-        needs_request=lambda a: (supports_checkin(realm_of(a))
+        needs_request=lambda a: (supports_compensation(realm_of(a))
                                  and not a.get('skip_tasks')
                                  and not a.get('invalid_reason')),
     )
@@ -2874,7 +3075,8 @@ def _set_upstream_overlap(enabled: bool) -> bool:
 
     **绝不能一起关 `activity_enabled`**（issue #513）：面板的 compensation 只领
     活动补偿，不包含活跃上报（`/v2/report`）与成长奖励（连登兑换 / 抽奖 / 礼包）。
-    国际版没有签到体系，活跃上报是它每天约 30 积分的唯一来源；关掉是净损失。
+    国际版同样支持签到与活跃上报，两者都会带来每日积分；关掉活跃上报会损失
+    这部分积分与成长奖励，是净损失。
 
     只在状态不一致时写文件 + 触发重载：点「只保留上游」时上游通常本来就开着，
     没必要为一次无变化的保存重启容器（会打断正在跑的请求）。
@@ -2970,6 +3172,106 @@ async def run_daily_task_now(body: dict = Body(...),
     # 任务可能覆盖多个分组（签到 / 领取 / 点亮），整体清缓存最稳（issue #444）。
     accountcache.clear()
     return {'ok': ok, 'message': message, 'task': task, 'plan': plan}
+
+
+def _parse_bool_opt(body: dict | None, key: str, default: bool) -> bool:
+    if not isinstance(body, dict) or key not in body or body[key] is None:
+        return default
+    raw = body[key]
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def _validate_optional_region(body: dict | None) -> str | None:
+    if not isinstance(body, dict):
+        return None
+    raw = str(body.get('region') or '').strip().upper()
+    if not raw:
+        return None
+    valid = {c for c, _ in tencent.INTERNATIONAL_REGIONS}
+    if raw not in valid:
+        raise HTTPException(
+            status_code=400,
+            detail=f'不支持的地区代码 {raw!r}（可选：{"、".join(sorted(valid))}）',
+        )
+    return raw
+
+
+@router.post('/accounts/auto-init')
+async def accounts_auto_init(
+    upstream_id: int | None = Query(None),
+    body: dict | None = Body(None),
+    user: dict = Depends(security.require_admin),
+) -> dict:
+    """批量初始化国际版账号（地区检测/提交 → 注册激活 → 领取 trial → 合并清 14017 冷却）。
+
+    可选 body：`{"region": "SG", "only_14017": false, "auto_detect": true, "clear_cooling": true}`。
+    不传 `region` 且 `auto_detect=true` 时按每个账号实测归属地区自动初始化（仅放行白名单）。
+    """
+    group = _group(upstream_id)
+    base_dir = _require_dir(group)
+    region = _validate_optional_region(body)
+    only_14017 = _parse_bool_opt(body, 'only_14017', False)
+    if only_14017 and not group.get('is_default'):
+        raise HTTPException(
+            status_code=409,
+            detail='该分组暂不支持按 14017 冷却筛选（缺少该实例的 state.json 路径）',
+        )
+    auto_detect = _parse_bool_opt(body, 'auto_detect', True)
+    clear_cooling = _parse_bool_opt(body, 'clear_cooling', True)
+    result = await globalinit.init_accounts(
+        base_dir,
+        region=region,
+        auto_detect=auto_detect,
+        only_14017=only_14017,
+        is_default_group=bool(group.get('is_default')),
+        clear_14017_cooling=clear_cooling,
+    )
+    security.audit(
+        user, 'accounts.auto_init', group['name'],
+        f"total={result['total']} ok={result['succeeded']} "
+        f"activated={result['activated']} cooling_cleared={result['cooling_cleared']}",
+    )
+    if result['succeeded'] > 0 or result['cooling_cleared'] > 0:
+        _invalidate_account_cache(group)
+    return result
+
+
+@router.post('/accounts/{filename}/init')
+async def account_init(
+    filename: str,
+    upstream_id: int | None = Query(None),
+    body: dict | None = Body(None),
+    user: dict = Depends(security.require_admin),
+) -> dict:
+    """初始化单个国际版账号（地区检测/提交 → 注册激活 → 领取 trial → 清理 14017 冷却）。
+
+    可选 body：`{"region": "SG", "auto_detect": true, "clear_cooling": true}`。
+    """
+    group = _group(upstream_id)
+    base_dir = _require_dir(group)
+    raw = _load(filename, base_dir)
+    region = _validate_optional_region(body)
+    auto_detect = _parse_bool_opt(body, 'auto_detect', True)
+    clear_cooling = _parse_bool_opt(body, 'clear_cooling', True)
+    auth = globalinit.auth_dict_from_raw(
+        raw, base_dir, is_default_group=bool(group.get('is_default')))
+    result = await globalinit.init_account(
+        auth,
+        region=region,
+        auto_detect=auto_detect,
+        clear_14017_cooling=clear_cooling,
+        is_default_group=bool(group.get('is_default')),
+    )
+    security.audit(
+        user, 'accounts.init', filename,
+        f"ok={result['ok']} region={result.get('region') or '-'} "
+        f"activated={result.get('activated')} cooling_cleared={result.get('cooling_cleared')}",
+    )
+    if result.get('ok') and (result.get('activated') or result.get('cooling_cleared')):
+        _invalidate_account_cache(group)
+    return {'file': filename, **result}
 
 
 @router.post('/accounts/{filename}/clear-cooling')
@@ -3288,39 +3590,19 @@ def _fallback_why(bit_code: str, disabled: bool, group: dict | None = None) -> s
     return '（该上游未启用管理接口，' + tail + next_step + '）'
 
 
-@router.post('/accounts/{filename}/disabled')
-async def account_set_disabled(
+async def _apply_account_disabled(
     filename: str,
-    body: dict = Body(...),
-    upstream_id: int | None = Query(None),
-    user: dict = Depends(security.require_admin),
+    body: dict,
+    group: dict,
+    base_dir: Path,
+    request_reload: Callable[[], bool],
 ) -> dict:
-    """临时停用 / 启用一个账号（issue #21、#45）。
-
-    两种机制，**优先用上游状态位**：
-
-      · `manual_disabled`（上游 2026-09-19 起的新接口）——语义是「对话流量摘除」
-        而非「账号冻结」：不被选中转发，但**签到 / token 保活 / 猫猫旅行照常执行**，
-        凭证与积分都是活的。这才是「先停一会儿」想要的语义。
-      · **改文件名**（加 `.disabled` 后缀，本面板旧实现）——账号完全退出账号池，
-        连排程任务都不再跑。副作用过大：积分不再增长、token 不再续期，回来时
-        可能已经过期。仅作为回退。
-
-    为什么必须保留回退：上游那组接口**默认不注册**（`admin.enabled` 默认 false，
-    关闭时一律 404——其注释写明是「不向外暴露管理面」的有意设计），旧版本更是
-    根本没有。没有回退的话，这些部署上「停用」按钮会直接失效。
-
-    body: {disabled: bool, reload: bool, reason: str}。
-    `reload` 默认 true，**只对回退的改名路径有意义**（旧上游不监听文件变化，
-    不重载就不生效；新上游有 5 秒热加载，重载只是为了不等那 5 秒）。
-    状态位路径不需要重载——它走的是上游自己的接口。要批量操作时可先传 false。
-    """
+    """单账号「临时停用 / 启用」的核心逻辑（单账号路由与批量路由共用，issue #553）。"""
     if not isinstance(body.get('disabled'), bool):
         raise HTTPException(status_code=400, detail='disabled 必须是布尔值')
     disabled = bool(body['disabled'])
     reason = str(body.get('reason') or '').strip() or '面板手动停用'
-    group = _group(upstream_id)
-    base_dir = _require_dir(group)
+    reload_allowed = body.get('reload', True) is not False
 
     # uid 用于调上游的状态位接口。用 any 版本读：用户手里的文件名可能与磁盘
     # 形态不一致（刚停用/刚启用时界面仍持旧名），只按一个名字读会解析不出 uid，
@@ -3358,8 +3640,8 @@ async def account_set_disabled(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         # 改名属文件动作（`disabled_by_panel` 会出现在列表里），直接失效缓存。
         _invalidate_account_cache(group)
-        if result['changed'] and body.get('reload', True) is not False:
-            reloaded = reload.request_restart(upstream=_reload_target(group))
+        if result['changed'] and reload_allowed:
+            reloaded = request_reload()
     else:
         # 启用：两条路都要清。先解掉改名标记（本地、幂等），再清状态位——
         # 两种机制理论上不会同时命中同一个账号，但手工改过文件、或跨版本
@@ -3372,8 +3654,8 @@ async def account_set_disabled(
         # 改名回退路径改了 `disabled_by_panel`；状态位路径改了 `manual_disabled`。
         # 两条都让列表缓存作废，后面所有返回分支共用这一处（issue #444）。
         _invalidate_account_cache(group)
-        if renamed_back and body.get('reload', True) is not False:
-            reloaded = reload.request_restart(upstream=_reload_target(group))
+        if renamed_back and reload_allowed:
+            reloaded = request_reload()
         if uid:
             base_url = group['base_url']
             api_key = upstreamsvc.forward_api_key(group)
@@ -3460,4 +3742,197 @@ async def account_set_disabled(
             + ('，正在重载上游使其生效' if reloaded
                else ('；请手动重启上游以生效' if result.get('changed') else ''))
         ),
+    }
+
+
+@router.post('/accounts/{filename}/disabled')
+async def account_set_disabled(
+    filename: str,
+    body: dict = Body(...),
+    upstream_id: int | None = Query(None),
+    user: dict = Depends(security.require_admin),
+) -> dict:
+    """临时停用 / 启用一个账号（issue #21、#45）。
+
+    两种机制，**优先用上游状态位**：
+
+      · `manual_disabled`（上游 2026-09-19 起的新接口）——语义是「对话流量摘除」
+        而非「账号冻结」：不被选中转发，但**签到 / token 保活 / 猫猫旅行照常执行**，
+        凭证与积分都是活的。这才是「先停一会儿」想要的语义。
+      · **改文件名**（加 `.disabled` 后缀，本面板旧实现）——账号完全退出账号池，
+        连排程任务都不再跑。副作用过大：积分不再增长、token 不再续期，回来时
+        可能已经过期。仅作为回退。
+
+    为什么必须保留回退：上游那组接口**默认不注册**（`admin.enabled` 默认 false，
+    关闭时一律 404——其注释写明是「不向外暴露管理面」的有意设计），旧版本更是
+    根本没有。没有回退的话，这些部署上「停用」按钮会直接失效。
+
+    body: {disabled: bool, reload: bool, reason: str}。
+    `reload` 默认 true，**只对回退的改名路径有意义**（旧上游不监听文件变化，
+    不重载就不生效；新上游有 5 秒热加载，重载只是为了不等那 5 秒）。
+    状态位路径不需要重载——它走的是上游自己的接口。要批量操作时可先传 false。
+    """
+    if not isinstance(body.get('disabled'), bool):
+        raise HTTPException(status_code=400, detail='disabled 必须是布尔值')
+    group = _group(upstream_id)
+    base_dir = _require_dir(group)
+    return await _apply_account_disabled(
+        filename, body, group, base_dir,
+        lambda: reload.request_restart(upstream=_reload_target(group)))
+
+
+def _batch_account_files(body: dict) -> list[str]:
+    """批量端点的文件清单校验：非空字符串数组，去重保留原顺序。"""
+    raw = body.get('files')
+    if not isinstance(raw, list) or not raw:
+        raise HTTPException(status_code=400, detail='files 必须是非空的账号文件名列表')
+    files: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            raise HTTPException(status_code=400, detail='files 中每一项都必须是账号文件名')
+        name = item.strip()
+        if name not in seen:
+            seen.add(name)
+            files.append(name)
+    return files
+
+
+def _batch_upstream_id(body: dict) -> int | None:
+    """批量端点的 upstream_id：与 skip-tasks 一致走 JSON body，缺省/0 = 默认分组。"""
+    raw = body.get('upstream_id')
+    if isinstance(raw, bool):
+        raise HTTPException(status_code=400, detail='upstream_id 不合法')
+    if raw in (None, '', 0, '0'):
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail='upstream_id 不合法') from None
+
+
+@router.post('/accounts/batch-disabled')
+async def accounts_batch_set_disabled(
+    body: dict = Body(...),
+    user: dict = Depends(security.require_admin),
+) -> dict:
+    """批量临时停用 / 启用账号（issue #553）。
+
+    对选中的每个账号逐个复用单账号路径（优先上游 `manual_disabled` 状态位，
+    不可用时回退改名）。单条失败不中断整批，结果里逐条给出成功/失败与原因。
+
+    与单账号端点最关键的区别：改名回退所需的内部重载在**整批结束后只触发一次**
+    （与一键刷新令牌同一约定）——逐条重载会把上游重启 N 遍，既慢又打断在途请求。
+
+    body: `{files: string[], disabled: bool, upstream_id?: int, reason?: str, reload?: bool}`。
+    权限与单账号「停用 / 启用」一致：管理员（`require_admin`）。
+    """
+    if not isinstance(body.get('disabled'), bool):
+        raise HTTPException(status_code=400, detail='disabled 必须是布尔值')
+    files = _batch_account_files(body)
+    group = _group(_batch_upstream_id(body))
+    base_dir = _require_dir(group)
+    reload_allowed = body.get('reload', True) is not False
+    reload_needed = False
+
+    def request_reload() -> bool:
+        nonlocal reload_needed
+        reload_needed = True
+        # 先按「会重载」回话（逐条文案用），真正的重载在整批结束后统一触发一次。
+        return True
+
+    results: list[dict] = []
+    for filename in files:
+        try:
+            res = await _apply_account_disabled(filename, body, group, base_dir, request_reload)
+        except HTTPException as exc:
+            results.append({'ok': False, 'file': filename, 'changed': False,
+                            'message': str(exc.detail)})
+        except Exception as exc:  # noqa: BLE001 —— 单个账号的意外错误不拖垮整批
+            logger.exception('批量停用/启用账号失败: %s', filename)
+            results.append({'ok': False, 'file': filename, 'changed': False,
+                            'message': f'操作失败：{exc}'})
+        else:
+            results.append(res)
+
+    reload_triggered = False
+    if reload_needed and reload_allowed:
+        reload_triggered = reload.request_restart(upstream=_reload_target(group))
+    if reload_needed and not reload_triggered:
+        # 重载没能调度（例如分组未登记容器名、或上游会热加载）：逐条回执别再说
+        # 「正在重载」，以免界面显示与实际不符。
+        for res in results:
+            if res.get('reload_triggered'):
+                res['reload_triggered'] = False
+                res['message'] = (str(res.get('message') or '')
+                                  .replace('，正在重载上游使其生效', '')
+                                  + '；未能自动重载上游，请手动重启上游以生效')
+    succeeded = sum(1 for r in results if r.get('ok') is not False)
+    return {
+        'ok': succeeded == len(results),
+        'total': len(results),
+        'succeeded': succeeded,
+        'failed': len(results) - succeeded,
+        'disabled': bool(body['disabled']),
+        'results': results,
+        'reload_triggered': reload_triggered,
+    }
+
+
+@router.post('/accounts/batch-delete')
+async def accounts_batch_delete(
+    body: dict = Body(...),
+    user: dict = Depends(security.require_session_admin),
+) -> dict:
+    """批量删除账号（issue #553）。
+
+    删除的是账号文件本身（凭证），不可逆——与单账号删除走同一套清理：
+    忘掉该 uid 的积分缓存、作废账号列表缓存，整批结束后只触发一次上游重载。
+
+    单个文件不存在 / 非法 / 删除失败只记为该条失败，不中断其余账号。
+    权限与单账号删除一致：**会话管理员**（`require_session_admin`，拒绝 API Token）。
+
+    body: `{files: string[], upstream_id?: int}`（upstream_id 走 body，缺省 = 默认分组）。
+    """
+    files = _batch_account_files(body)
+    group = _group(_batch_upstream_id(body))
+    base_dir = _require_dir(group)
+    results: list[dict] = []
+    removed_any = False
+    for filename in files:
+        uid = ''
+        try:
+            raw = _load(filename, base_dir)
+            uid = str((raw.get('account') or {}).get('uid') or '')
+        except HTTPException:
+            uid = ''
+        try:
+            removed = wb2api.delete_auth_account(filename, base_dir)
+        except ValueError as exc:
+            results.append({'file': filename, 'uid': uid, 'ok': False, 'message': str(exc)})
+            continue
+        except OSError as exc:
+            results.append({'file': filename, 'uid': uid, 'ok': False,
+                            'message': f'删除失败：{exc}'})
+            continue
+        if not removed:
+            results.append({'file': filename, 'uid': uid, 'ok': False,
+                            'message': '账号文件不存在'})
+            continue
+        if uid:
+            creditsvc.forget(uid)
+        removed_any = True
+        results.append({'file': filename, 'uid': uid, 'ok': True, 'message': '已删除'})
+    reload_triggered = False
+    if removed_any:
+        _invalidate_account_cache(group)
+        reload_triggered = reload.request_restart(upstream=_reload_target(group))
+    succeeded = sum(1 for r in results if r.get('ok') is True)
+    return {
+        'ok': succeeded == len(results),
+        'total': len(results),
+        'succeeded': succeeded,
+        'failed': len(results) - succeeded,
+        'results': results,
+        'reload_triggered': reload_triggered,
     }

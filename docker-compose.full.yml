@@ -6,6 +6,13 @@
 #      首启未设 WB_ADMIN_PASSWORD 时，随机密码打印在容器日志：
 #      docker compose -f docker-compose.full.yml logs workbuddy-manager | grep -A2 密码
 #
+# 可选：桌面端账号切换（账号页每行的切换按钮，默认关闭）
+#   1) 自动检测系统、把 auth 路径写进 .env：bash deploy/enable-desktop-switch.sh
+#      （--disable 关闭；--path 手动指定；mac/Windows/Linux 路径自动选）
+#   2) docker compose -f docker-compose.full.yml up -d   # 改了 .env 必须重建才生效
+#   3) 账号页切换按钮可用；未设置时挂 /dev/null，按钮置灰并给引导
+#   详见下方 volumes 里 /host-workbuddy-auth 的注释、docs/fork-desktop-switch.md
+#
 # 与 docker-compose.yml 的区别（选一个用，不要混）：
 #   · docker-compose.yml        只起管理端，上游由你自己部署（源码形态，可用容器内
 #                               的一键更新维护）。适合已有上游、或要跑多个分组池的人。
@@ -58,8 +65,9 @@ services:
       WB_RISK_EVENT_RETENTION_DAYS: ${WB_RISK_EVENT_RETENTION_DAYS:-}
       WB_DB_MAINTENANCE_INTERVAL_HOURS: ${WB_DB_MAINTENANCE_INTERVAL_HOURS:-}
       WB_JOURNAL_SIZE_LIMIT: ${WB_JOURNAL_SIZE_LIMIT:-}
-      # 容器名，供依赖 docker 的功能定位上游（本文件默认不挂 docker.sock，
-      # 这些功能会如实降级为「请到宿主机操作」）。
+      # 容器名，供依赖 docker 的功能定位上游。本文件默认不挂 docker.sock，
+      # 这些功能会如实降级；需要账号回填 / 自动重载上游 / 一键更新时按下方
+      # volumes 的注释显式开启 socket。
       WB2API_CONTAINER: workbuddy2api
       # 首启管理员密码；不设则随机生成并打印到日志（推荐首启后立即改）
       # WB_ADMIN_PASSWORD: "改成你的强密码"
@@ -79,6 +87,33 @@ services:
       PGID: "10001"
     volumes:
       - ${WB_DATA_VOLUME:-./data}:/opt/workbuddy
+      # WorkBuddy 桌面端账号切换（可选，默认关闭）：把宿主 auth 目录挂进容器。
+      # 未设置 WB_DESKTOP_AUTH_HOST 时挂 /dev/null（探测为未挂载，界面置灰引导）。
+      # 启用时在 .env 里按平台设置 WB_DESKTOP_AUTH_HOST：
+      #   macOS:   ~/Library/Application Support/CodeBuddyExtension/Data/Public/auth
+      #   Windows: ~/AppData/Local/CodeBuddyExtension/Data/Public/auth
+      #   Linux:   ~/.local/share/CodeBuddyExtension/Data/Public/auth
+      - ${WB_DESKTOP_AUTH_HOST:-/dev/null}:/host-workbuddy-auth
+      # WorkBuddy 5.13.1+ 的登录态目录（CN=~/.workbuddy/auth、global=~/.workbuddy-ai/auth）：
+      # 容器里挂到 service 默认写入位置（HOME=/app）；与上面旧路径一起挂 = 兼容新旧版本。
+      - ${WB_DESKTOP_NEW_AUTH_HOST:-/dev/null}:/app/.workbuddy/auth
+      - ${WB_DESKTOP_NEW_AUTH_GLOBAL_HOST:-/dev/null}:/app/.workbuddy-ai/auth
+      # docker 控制套接字：**默认不挂**（opt-in）。
+      #
+      # 挂了它，容器内的管理端才能读上游日志并重建上游容器 —— 也就是
+      # 「请求日志的账号回填」、保存设置后自动重载上游、界面一键更新这些功能。
+      # 不挂时这些功能会如实降级：账号列保持空白，其余功能不受影响。
+      #
+      # 安全性：挂 docker.sock 等于把宿主 root 权限交给本容器，所以不默认开启。
+      # 需要时取消下一行的注释并重建容器即可（入口脚本会自动把 socket 的属组
+      # 授予业务进程，不必手工填 DOCKER_GID）：
+      #
+      # - /var/run/docker.sock:/var/run/docker.sock
+    # 可选：显式把宿主 docker 组补进容器（入口脚本也会自动处理；若你想用
+    # group_add，按下面两步：宿主取 GID `stat -c '%g' /var/run/docker.sock`
+    # 写进 .env 的 DOCKER_GID，再取消注释）：
+    # group_add:
+    #   - "${DOCKER_GID:-999}"
     ports:
       # 只监听本机：管理端持有全部账号凭据，必须藏在反向代理之后。
       - "127.0.0.1:7864:7864"

@@ -31,11 +31,13 @@ from .realm import (
     billing_paths,
     chat_base,
     chat_paths,
+    checkin_headers,
     cli_ua,
     device_token_for,
     headers as realm_headers,
     realm_of,
     resolve_realm,
+    supports_compensation,
     supports_checkin,
 )
 
@@ -737,24 +739,25 @@ def is_already_checkin_message(code: int, message: str = '') -> bool:
 async def checkin(access_token: str | dict, realm: Realm = CN) -> tuple[int, str]:
     """每日签到。10001 = 今日已签到，属正常幂等。
 
-    **国际版没有签到体系**：上游调度器对 global 账号直接过滤、不发起任何请求
-    （理由是避免风控）。这里同样直接返回、不打接口——否则会白吃一个 4xx，
-    还可能被当成异常行为。
+    CN 与 global 都支持（2026-12-16 国际版官方桌面端抓包确认）：
+    `POST https://www.workbuddy.ai/v2/billing/meter/daily-checkin`，请求体 `{}`，
+    成功返回 HTTP 200 + `code=0`。国际版请求头走 `checkin_headers` 的桌面端形态；
+    国内版保持原 billing 头与 `/v2` 路径不变。
 
     access_token 可传字符串（只有 Authorization）或完整 auth dict
     （额外带上 X-User-Id 等身份头——上游 billing 域一直这么做，见 BillingHeaders）。
 
-    返回码：0 成功 / 10001 今日已签到 / -2 国际版跳过 / -3 上游瞬时拒绝
+    返回码：0 成功 / 10001 今日已签到 / -2 该版本不支持 / -3 上游瞬时拒绝
     （10001「签到失败，请稍后重试」，可退避重试）/ -1 网络或解析异常。
     """
     if not supports_checkin(realm):
-        return -2, '国际版无签到体系，已跳过'
+        return -2, '该账号不支持签到，已跳过'
     try:
         async with _account_http_client(access_token if isinstance(access_token, dict) else {}) as client:
             resp = await client.post(
                 f'{billing_base(realm)}{billing_paths(realm, "daily-checkin")[0]}',
                 json={},
-                headers=_billing_hdr(realm, access_token),
+                headers=checkin_headers(realm, access_token),
             )
         code, _ = _envelope(resp)
         if code == 0:
@@ -820,9 +823,10 @@ async def claim_compensation(access_token: str | dict,
       · `failed`  —— 网络或协议层失败（可重试）
       · `skipped` —— 国际版没有这个活动，未发请求
     """
-    if not supports_checkin(realm):
+    if not supports_compensation(realm):
         # 公告只面向国内版（原话「面向 WorkBuddy 国内版全量用户」）；国际版连这个
-        # 模块都没有，打过去只会白吃一次 4xx —— 与签到的门控同理。
+        # 模块都没有，打过去只会白吃一次 4xx。注意不能再用 supports_checkin：
+        # 国际版签到已放开，补偿仍然只属于国内版。
         return 'skipped', 0, '国际版无此活动，已跳过'
     try:
         async with _account_http_client(access_token if isinstance(access_token, dict) else {}) as client:
@@ -1022,8 +1026,16 @@ async def _fetch_enterprise_credits(
         return False, None, f'企业额度查询异常: {err_text(exc)}', []
 
 
-async def fetch_models(auth: dict) -> tuple[bool, list | str]:
+async def fetch_models(auth: dict, *, include_generation: bool = False,
+                      notes: list[str] | None = None) -> tuple[bool, list | str]:
     """拉取该账号可用的 CLI 模型（含显示名、上下文、最大输出、推理档位）。
+
+    `include_generation=True` 时保留可识别的生图 / 视频生成模型，并带上
+    `generation_kind`。默认仍只返回聊天模型，避免聊天模型选择器列出无法按
+    chat 协议调用的条目；模型中心需要完整目录，因此会显式开启。
+
+    `notes` 传了列表时，往里追加「没让整次取数失败、但结果不完整」的说明
+    （目前只有一种：`/v3/config` 那一路没取到）。
 
     为什么要管理端自己拉、而不是用上游的 /v1/models：上游把腾讯返回的
     `name`（显示名）和 `reasoning.supportedEfforts`（推理档位）**丢掉了**，
@@ -1041,11 +1053,17 @@ async def fetch_models(auth: dict) -> tuple[bool, list | str]:
       - 国内版（上游 FetchModels）：企业端点按 agents 的 `cli` 列表过滤；
       - 国际版（上游 parseGlobalModelNames）：企业端点取 `data.models` **全量**，
         不看 agents——国际版模型目录不由国内版的 `cli` 白名单定义；
-      - `/v3/config` 两域都是**全量**（它没有 agents），但要过非对话过滤。
+      - `/v3/config` 的对话可见口径与国内版企业端点相同（它**同样带 agents**，
+        此前说它没有、按全量解析是错的）；但它的 `data.models` 是平台全量目录，
+        生图 / 视频模型只在这里、且从不在 cli 菜单里，所以在菜单过滤**之前**单独
+        留存（见 `_keep_generation_models`）。
       - `disabled` 的条目不收录，跳过无 id 的条目。
 
     合并口径与上游一致：`/v3/config` 条目为主（同 id 时字段以它为准），企业端点
     只补它没有的模型；输出顺序稳定（v3 在前、企业端点补充项在后）。
+
+    官方默认视频模型取自同一份 `/v3/config` 的 `defaultVideoModel`，在对应条目上
+    标 `is_default_video`（官方只在它确实是带完整能力的视频模型时才采用）。
 
     返回 (ok, models 或错误信息)。不含任何凭据。
     """
@@ -1092,11 +1110,19 @@ async def fetch_models(auth: dict) -> tuple[bool, list | str]:
     v3_data, v3_err = v3_res
     if ent_data is None and v3_data is None:
         return False, f'模型接口返回 {ent_err}（/v3/config 亦失败：{v3_err}）'
+    if v3_data is None and ent_data is not None and notes is not None:
+        # 两路只要有一路成功就算成功，但这种「成功」是残缺的：生图 / 视频模型只在
+        # /v3/config 的全量目录里。不说一声，界面上的表现就是「没有生图 / 视频模型」，
+        # 看不出其实是这一路没取到。
+        notes.append(f'/v3/config 未取到（{v3_err}），本次只有企业端点的对话菜单，'
+                     '生图 / 视频模型可能缺失')
 
     # 各自解析成「id → 条目」再合并。解析函数与 order 分离，是为了让合并
     # 能按「主路原序在前、补缺项在后」输出，而不是依赖字典的插入序。
-    ent_items, ent_order = _parse_model_payload(ent_data, realm)
-    v3_items, v3_order = _parse_model_payload(v3_data, realm)
+    ent_items, ent_order = _parse_model_payload(
+        ent_data, realm, include_generation=include_generation)
+    v3_items, v3_order = _parse_model_payload(
+        v3_data, realm, include_generation=include_generation)
     if not ent_items and not v3_items:
         return False, '模型接口未返回任何可用模型'
 
@@ -1110,6 +1136,14 @@ async def fetch_models(auth: dict) -> tuple[bool, list | str]:
             order.append(mid)
     for mid, item in merged.items():
         item.update(_image_capability(ent_items.get(mid), v3_items.get(mid)))
+    default_video = (str(v3_data.get('defaultVideoModel') or '').strip()
+                     if isinstance(v3_data, dict) else '')
+    official_default = merged.get(default_video)
+    if (default_video and include_generation
+            and official_default is not None
+            and official_default.get('generation_kind') == 'video'
+            and official_default.get('video_capability')):
+        official_default['is_default_video'] = True
     out = [merged[i] for i in order]
     if not out:
         return False, '模型接口未返回任何可用模型'
@@ -1136,7 +1170,9 @@ def _image_capability(enterprise: dict | None, config_v3: dict | None) -> dict:
     }
 
 
-def _parse_model_payload(data: object, realm: Realm) -> tuple[dict[str, dict], list[str]]:
+def _parse_model_payload(
+    data: object, realm: Realm, *, include_generation: bool = False,
+) -> tuple[dict[str, dict], list[str]]:
     """把一路响应解析成「id → 条目」与输出顺序。
 
     容忍两种形态：对象列表（常规）与字符串数组（窄表，只有模型名）。
@@ -1172,45 +1208,9 @@ def _parse_model_payload(data: object, realm: Realm) -> tuple[dict[str, dict], l
 
     info: dict[str, dict] = {}
     for m in raw_models:
-        if not isinstance(m, dict) or not m.get('id'):
-            continue
-        reasoning = m.get('reasoning') if isinstance(m.get('reasoning'), dict) else {}
-        efforts = reasoning.get('supportedEfforts')
-        mid = str(m['id'])
-        tags = m.get('tags') if isinstance(m.get('tags'), list) else []
-        info[mid] = {
-            'id': mid,
-            'name': str(m.get('name') or '').strip(),
-            'context_length': _as_int(m.get('maxInputTokens')),
-            'max_output_tokens': _as_int(m.get('maxOutputTokens')),
-            'disabled': bool(m.get('disabled')),
-            'efforts': [str(x) for x in efforts if x] if isinstance(efforts, list) else [],
-            # 推理默认档位（上游 2026-09-14 起解析并用于 thinking 决策）。
-            # 空 = 上游未声明，此时上游会回退到自己的硬编码默认。
-            'default_effort': str(reasoning.get('defaultEffort') or '').strip(),
-            # 官方平台图片输入声明；不代表模型原生多模态能力。
-            'supports_images': m.get('supportsImages') if type(m.get('supportsImages')) is bool else None,
-            # ── 以下为上游 2026-09-15 补齐的模型目录字段（我们直连腾讯，本就能取到）──
-            # 说明：字段名照上游 dynModelEntry 的 JSON 标签（descriptionZh / credits /
-            # tags / vendor …），那是它从同一接口解析出来的实测结果，不是猜的。
-            'description': str(m.get('descriptionZh') or '').strip(),
-            # 积分倍率原文（如 "x0.05"）：同一个 prompt 在不同模型上的扣费倍率，
-            # 用户据此挑更省的模型。仅展示，不参与选号（与上游口径一致）。
-            'credits': str(m.get('credits') or '').strip(),
-            'vendor': str(m.get('vendor') or '').strip(),
-            'tags': [str(t) for t in tags if t],
-            'is_default': bool(m.get('isDefault')),
-            'supports_reasoning': bool(m.get('supportsReasoning')),
-            'supports_tool_call': bool(m.get('supportsToolCall')),
-            'only_reasoning': bool(m.get('onlyReasoning')),
-            # 推理摘要模式（如 "auto"）；与 supportedEfforts 不同源
-            'reasoning_summary': str(reasoning.get('summary') or '').strip(),
-            # 非对话过滤（nes- / 输出≤256 / text-to-image）：**国内版全域**适用
-            # （上游在 CN 的 console 与 v3 两路都做）。国际版不做——那套规则源自
-            # 国内版 harness，套到国际版会重犯「用国内版口径裁剪国际版」的错误。
-            '_non_chat': realm != GLOBAL and _non_chat_model(
-                mid, _as_int(m.get('maxOutputTokens')), tags),
-        }
+        entry = _model_entry(m, realm)
+        if entry is not None:
+            info[entry['id']] = entry
 
     # 国内版：cli 列表为空时退回全部未禁用模型（上游此时直接报错，但管理端只是
     # 展示，给个可用列表比整页空白更有用，来源会在 UI 上如实标注）。
@@ -1222,12 +1222,96 @@ def _parse_model_payload(data: object, realm: Realm) -> tuple[dict[str, dict], l
         item = info.get(i)
         if not item or item['disabled']:
             continue
-        # 内部标记一律去掉（无论是否命中过滤）——否则它会随 API 响应漏到前端
+        # 内部标记一律去掉（无论是否命中过滤）——否则它会随 API 响应漏到前端。
+        # 模型中心需要完整目录：命中非聊天规则、但能确认是生图 / 视频生成时保留；
+        # 嵌入、补全、代码专用等真正不能按本网关媒体端点调用的条目仍然剔除。
         if item.pop('_non_chat', False):
-            continue
+            if not (include_generation and item.get('generation_kind')):
+                continue
         items[i] = item
         order.append(i)
+    if include_generation:
+        _keep_generation_models(info, items, order, data, realm)
     return items, order
+
+
+def _model_entry(m: dict, realm: Realm) -> dict | None:
+    """把腾讯模型对象解析成管理端统一的条目；没有 id 时返回 None。"""
+    if not isinstance(m, dict) or not m.get('id'):
+        return None
+    reasoning = m.get('reasoning') if isinstance(m.get('reasoning'), dict) else {}
+    efforts = reasoning.get('supportedEfforts')
+    mid = str(m['id'])
+    tags = m.get('tags') if isinstance(m.get('tags'), list) else []
+    return {
+        'id': mid,
+        'name': str(m.get('name') or '').strip(),
+        'context_length': _as_int(m.get('maxInputTokens')),
+        'max_output_tokens': _as_int(m.get('maxOutputTokens')),
+        'disabled': bool(m.get('disabled')),
+        'efforts': [str(x) for x in efforts if x] if isinstance(efforts, list) else [],
+        # 推理默认档位（上游 2026-09-14 起解析并用于 thinking 决策）。
+        # 空 = 上游未声明，此时上游会回退到自己的硬编码默认。
+        'default_effort': str(reasoning.get('defaultEffort') or '').strip(),
+        # 官方平台图片输入声明；不代表模型原生多模态能力。
+        'supports_images': m.get('supportsImages') if type(m.get('supportsImages')) is bool else None,
+        # ── 以下为上游 2026-09-15 补齐的模型目录字段（我们直连腾讯，本就能取到）──
+        # 说明：字段名照上游 dynModelEntry 的 JSON 标签（descriptionZh / credits /
+        # tags / vendor …），那是它从同一接口解析出来的实测结果，不是猜的。
+        'description': str(m.get('descriptionZh') or '').strip(),
+        # 积分倍率原文（如 "x0.05"）：同一个 prompt 在不同模型上的扣费倍率，
+        # 用户据此挑更省的模型。仅展示，不参与选号（与上游口径一致）。
+        'credits': str(m.get('credits') or '').strip(),
+        'vendor': str(m.get('vendor') or '').strip(),
+        'tags': [str(t) for t in tags if t],
+        'is_default': bool(m.get('isDefault')),
+        'supports_reasoning': bool(m.get('supportsReasoning')),
+        'supports_tool_call': bool(m.get('supportsToolCall')),
+        'only_reasoning': bool(m.get('onlyReasoning')),
+        # 推理摘要模式（如 "auto"）；与 supportedEfforts 不同源
+        'reasoning_summary': str(reasoning.get('summary') or '').strip(),
+        'generation_kind': generation_kind_of(mid, tags),
+        # 视频模型能力（官方 videoGeneration）：分辨率 / 秒数 / 宽高比 / 音频模式等。
+        'video_capability': video_capability_of(m),
+        # 非对话过滤（nes- / 输出≤256 / text-to-image）：**国内版全域**适用
+        # （上游在 CN 的 console 与 v3 两路都做）。国际版不做——那套规则源自
+        # 国内版 harness，套到国际版会重犯「用国内版口径裁剪国际版」的错误。
+        '_non_chat': realm != GLOBAL and _non_chat_model(
+            mid, _as_int(m.get('maxOutputTokens')), tags),
+    }
+
+
+def _keep_generation_models(info: dict[str, dict], items: dict[str, dict],
+                            order: list[str], data: object, realm: Realm) -> None:
+    """把被「可见性」挡在清单外的生图 / 视频模型补回目录。
+
+    对话清单的可见性与媒体模型是两回事：`/v3/config` 的 `data.models` 是平台
+    **全量**目录，客户端菜单（`agents[cli].models`）只是其中一个子集，而生图 /
+    视频模型从不出现在对话菜单里。按菜单过滤之后再去找它们，必然一条不剩——
+    2026-11-28 的官方客户端抓包即此：58 个模型里有 4 个媒体模型，cli 菜单 17 个
+    全是聊天模型。上游网关也是在过滤**之前**把这批模型另外留存的。
+
+    另有一处容易漏：优惠数组 `modelPromotions` 里会内嵌只有 id/name/tags 的
+    模型定义，上游把部分出图模型只放在那里（上游实测国际版 `hy-image-3.5`），
+    `data.models` 里没有。只补媒体生成类，其它形态没有实测样本，不猜。
+    """
+    for mid, item in info.items():
+        if mid in items or item['disabled']:
+            continue
+        item.pop('_non_chat', None)
+        if item.get('generation_kind'):
+            items[mid] = item
+            order.append(mid)
+    promotions = data.get('modelPromotions') if isinstance(data, dict) else None
+    for promo in promotions if isinstance(promotions, list) else []:
+        entry = _model_entry(promo, realm)
+        if entry is None or entry['id'] in items or entry['disabled']:
+            continue
+        entry.pop('_non_chat', None)
+        if not entry['generation_kind']:
+            continue
+        items[entry['id']] = entry
+        order.append(entry['id'])
 
 
 # 非对话模型的 tag 白名单（剔除）。除上游已有的 `text-to-image`，这里补上
@@ -1272,6 +1356,135 @@ _NON_CHAT_ID_SUFFIXES = ('-video', '-tts', '-audio')
 # 先于 `_NON_CHAT_ID_MARKERS` 判定 —— 否则 `xxx-video-understanding` 这种会被
 # 视频规则误伤。宁可漏剔一个，也别剔掉用户能用的模型。
 _CHAT_MULTIMODAL_MARKERS = ('understanding', '-vl', 'vl-', 'vision', 'multimodal', 'omni')
+
+_GENERATION_TAG_KINDS = {
+    'text-to-image': 'image',
+    'image-to-image': 'image',
+    'image-generation': 'image',
+    'text-to-video': 'video',
+    'image-to-video': 'video',
+    'video-generation': 'video',
+}
+
+
+def generation_kind_of(mid: str, tags: list | tuple) -> str:
+    """识别生图 / 视频生成模型，返回 ``image`` / ``video`` / 空串。
+
+    优先使用上游目录标签；标签缺失时只认明确的生成类命名，避免把
+    ``qwen-image-understanding`` 这类能读图但输出文字的聊天模型误归类。
+    """
+    for raw in tags or ():
+        kind = _GENERATION_TAG_KINDS.get(str(raw).strip().lower())
+        if kind:
+            return kind
+    low = (mid or '').strip().lower()
+    if (any(marker in low for marker in (
+            'text-to-video', 'image-to-video', 'video-generation', 'video-gen', '-video-'))
+            or low.endswith('-video')):
+        return 'video'
+    if any(marker in low for marker in (
+            'text-to-image', 'image-to-image', 'image-generation', 'image-gen',
+            'hunyuan-image', 'hy-image')):
+        return 'image'
+    return ''
+
+
+# ── 视频模型能力（官方客户端的 models[].videoGeneration）──────────────────────
+#
+# 官方客户端的生视频参数**不是硬编码**：它读模型元数据里的 `videoGeneration`
+# 对象（来自 GET /v3/config），能力齐全就严格校验（不在可选值里直接报错），
+# 不齐全才降级到硬编码兜底（720P/1080P、16:9/9:16/1:1、5 秒）。
+#
+# 我们直连腾讯接口时拿到的模型对象里本来就有这个字段，此前没解析 —— 所以生视频台
+# 的分辨率/时长/宽高比只能靠猜。这里按官方字段名原样解析下来，`complete` 复刻官方
+# 的 `hasCompleteVideoGeneration`：它决定前端走「严格按模型」还是「兜底」。
+
+_VIDEO_CAP_LIST_STR = ('resolutions', 'aspectRatios')
+_VIDEO_CAP_LIST_INT = ('supportedSeconds',)
+_VIDEO_CAP_STR = ('defaultResolution', 'defaultAspectRatio', 'audioMode')
+_VIDEO_CAP_INT = ('minSeconds', 'maxSeconds', 'defaultSeconds', 'maxPromptLength',
+                  'maxReferenceVideos', 'maxReferenceImages', 'maxReferenceAudios',
+                  'maxReferenceMaterials')
+_VIDEO_CAP_BOOL = ('allowMixedReferenceMaterials', 'defaultEnableAudio', 'supportsFirstFrame',
+                   'supportsFirstLastFrame', 'lastFrameRequiresFirstFrame',
+                   'framesExclusiveWithReferenceMaterials', 'referenceAudioRequiresVisualMaterial')
+_VIDEO_CAP_REQUIRED = ('maxReferenceVideos', 'maxReferenceImages', 'maxReferenceAudios',
+                       'maxReferenceMaterials', 'allowMixedReferenceMaterials',
+                       'defaultEnableAudio', 'supportsFirstFrame', 'supportsFirstLastFrame',
+                       'lastFrameRequiresFirstFrame', 'framesExclusiveWithReferenceMaterials',
+                       'referenceAudioRequiresVisualMaterial')
+
+
+def _video_capability_complete(cap: dict) -> bool:
+    """能力是否齐全（复刻官方 hasCompleteVideoGeneration）。"""
+    resolutions = cap.get('resolutions') or []
+    default_resolution = cap.get('defaultResolution')
+    if not resolutions or not default_resolution or default_resolution not in resolutions:
+        return False
+    supported = cap.get('supportedSeconds') or []
+    has_range = 'minSeconds' in cap and 'maxSeconds' in cap
+    if not supported and not has_range:
+        return False
+    default_seconds = cap.get('defaultSeconds')
+    if default_seconds is None:
+        return False
+    if supported:
+        if default_seconds not in supported:
+            return False
+    elif not (cap['minSeconds'] <= default_seconds <= cap['maxSeconds']):
+        return False
+    ratios = cap.get('aspectRatios') or []
+    default_ratio = cap.get('defaultAspectRatio')
+    if not ratios or not default_ratio or default_ratio not in ratios:
+        return False
+    if not cap.get('maxPromptLength'):
+        return False
+    if not cap.get('audioMode'):
+        return False
+    return all(key in cap for key in _VIDEO_CAP_REQUIRED)
+
+
+def video_capability_of(model: object) -> dict | None:
+    """解析模型对象里的 `videoGeneration`；没有或不是对象时返回 None。
+
+    字段名与官方保持一致（前端按同一套名字用），`complete` 是我们额外算的
+    「能力是否齐全」标记。未声明的字段一律不补 —— 缺失与 false 必须分开，
+    否则前端会把「上游没说」当成「不支持」。
+    """
+    if not isinstance(model, dict):
+        return None
+    raw = model.get('videoGeneration')
+    if not isinstance(raw, dict) or not raw:
+        return None
+    cap: dict = {}
+    for key in _VIDEO_CAP_LIST_STR:
+        value = raw.get(key)
+        if isinstance(value, list):
+            items = [str(x).strip() for x in value if str(x).strip()]
+            if items:
+                cap[key] = items
+    for key in _VIDEO_CAP_LIST_INT:
+        value = raw.get(key)
+        if isinstance(value, list):
+            items = [_as_int(x) for x in value if isinstance(x, (int, float)) and not isinstance(x, bool)]
+            items = [x for x in items if x > 0]
+            if items:
+                cap[key] = items
+    for key in _VIDEO_CAP_STR:
+        value = str(raw.get(key) or '').strip()
+        if value:
+            cap[key] = value
+    for key in _VIDEO_CAP_INT:
+        value = raw.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            cap[key] = int(value)
+    for key in _VIDEO_CAP_BOOL:
+        if type(raw.get(key)) is bool:
+            cap[key] = raw[key]
+    if not cap:
+        return None
+    cap['complete'] = _video_capability_complete(cap)
+    return cap
 
 
 def _non_chat_model(mid: str, max_output_tokens: int, tags: list) -> bool:
@@ -1689,13 +1902,16 @@ def _explain_code(code: int | str, msg: str = '') -> str:
     return ' '.join(parts)
 
 
-# ── 国际版：地区注册与 trial ──────────────────────────────
-# 国际版新号必须先完成地区注册，否则聊天会报 14017「trial not activated」。
+# ── 国际版：地区注册激活与 trial ────────────────────────────
+# 国际版新号必须先完成「提交地区 → overseas/user/register 激活 → 领取 trial」，
+# 否则聊天会报 429 code=14017（The trial version is not yet activated），
+# 查积分会报 409 code=19025（cloud account business limit）。
 # 端口与流程对齐上游 scripts/global_region.py（从其反编译结果整理）：
-#   GET  /auth/realms/copilot/overseas/user/register?userId=<uid>  查是否已注册
-#   POST /console/login/account                                     提交地区
-#   POST /billing/ide/trial                                         领一次性 trial
-# 注意：**地区由使用者决定**，这里只提供提交能力，不替用户选国家。
+#   GET  /auth/realms/copilot/overseas/user/register?userId=<uid>  查状态 / 触发激活
+#   POST /billing/area/get-user-area-info                          自动检测地区
+#   POST /console/login/account                                    提交地区
+#   POST /billing/ide/trial                                        领一次性 trial
+# 注意：自动检测只放行 INTERNATIONAL_REGIONS 白名单内的地区码，绝不伪造国家。
 INTERNATIONAL_REGIONS: tuple[tuple[str, str], ...] = (
     # (IOS2 代码, 地区中文名) —— 国际版官网给出的可选短名单
     ('HK', '中国香港'),
@@ -1707,9 +1923,11 @@ INTERNATIONAL_REGIONS: tuple[tuple[str, str], ...] = (
     ('ID', '印度尼西亚'),
 )
 
+_NEEDS_REGION_MSG = '尚未完成地区注册'
+
 
 async def registration_status(auth: dict) -> tuple[bool, str]:
-    """查该国际版账号是否已完成地区注册。
+    """查该国际版账号是否已完成地区注册（同时也是提交地区后的激活端点）。
 
     返回 (ok, 说明)。ok=True 表示**已完成**（无需再注册）。
     国内版无此步骤，直接返回已完成。
@@ -1730,22 +1948,69 @@ async def registration_status(auth: dict) -> tuple[bool, str]:
         code, data = _envelope(resp)
         if code == 200 or code == 0:
             return True, '地区注册已完成'
-        if code == 500:
-            return False, '尚未完成地区注册'
-        # 「region required」也是未注册的一种表述
-        text = str(data or '')
-        if 'region required' in text.lower():
-            return False, '尚未完成地区注册'
+        raw_msg = ''
+        try:
+            env = resp.json()
+            if isinstance(env, dict):
+                raw_msg = str(env.get('msg') or env.get('message') or '')
+        except Exception:  # noqa: BLE001
+            raw_msg = ''
+        # code=500 或 msg/data 含 "region required" 均表示尚未完成地区注册
+        if code == 500 or 'region required' in f'{raw_msg} {data or ""}'.lower():
+            return False, _NEEDS_REGION_MSG
         return False, f'注册状态未知 code={code}'
     except Exception as exc:  # noqa: BLE001
         return False, f'查询注册状态异常: {err_text(exc)}'
+
+
+async def detect_region(auth: dict) -> tuple[bool, str, str]:
+    """自动检测国际版账号当前归属地区（对齐上游 scripts/global_region.py）。
+
+    返回 `(ok, ios2, 说明)`。只放行 `INTERNATIONAL_REGIONS` 白名单内的地区码：
+    上游返回名单外国家或空值时返回 `ok=False`，不替用户伪造地区。
+    """
+    realm = realm_of(auth)
+    if realm != GLOBAL:
+        return False, '', '国内版无需检测地区'
+    token = str(auth.get('access_token') or '')
+    if not token:
+        return False, '', '缺少 accessToken'
+    try:
+        async with _account_http_client(auth) as client:
+            resp = await client.post(
+                f'{billing_base(realm)}/billing/area/get-user-area-info',
+                json={'action': 'getUserAreaInfo'},
+                headers=_billing_hdr(realm, auth),
+            )
+        code, data = _envelope(resp)
+        if code != 0 or data is None:
+            return False, '', f'检测地区失败 code={code}'
+        inner = json.loads(data) if isinstance(data, str) else data
+        if not isinstance(inner, dict):
+            return False, '', '检测地区响应格式异常'
+        inner_code = inner.get('code')
+        if inner_code not in (None, 0):
+            return False, '', f'检测地区失败 code={inner_code}'
+        area = inner.get('data') if isinstance(inner.get('data'), dict) else inner
+        ios2 = str((area or {}).get('IOS2') or '').strip().upper()
+        if not ios2:
+            return False, '', '未检测到账号所属地区'
+        valid = {c for c, _ in INTERNATIONAL_REGIONS}
+        if ios2 not in valid:
+            return False, ios2, (
+                f'检测到的地区 {ios2!r} 不在国际版支持名单内'
+                f'（可选：{"、".join(sorted(valid))}）'
+            )
+        return True, ios2, f'检测到地区 {ios2}'
+    except Exception as exc:  # noqa: BLE001
+        return False, '', f'检测地区异常: {err_text(exc)}'
 
 
 async def submit_region(auth: dict, region_code: str) -> tuple[bool, str]:
     """提交国际版账号的地区。
 
     region_code 取 INTERNATIONAL_REGIONS 里的代码（如 'HK'）。
-    提交成功后建议再调 registration_status 复核（上游脚本也是这么做的）。
+    提交成功后**必须**再调 registration_status 触发海外注册激活（见 init_global_account）。
 
     请求体形状**照上游参照实现 scripts/global_region.py**（其注释标注「实测」）：
 
@@ -1848,11 +2113,166 @@ async def claim_trial(auth: dict) -> tuple[bool, str]:
         code, data = _envelope(resp)
         if code == 0:
             return True, 'trial 已领取'
-        if code == 14051 or '14051' in str(data or ''):
+        raw_msg = ''
+        try:
+            env = resp.json()
+            if isinstance(env, dict):
+                raw_msg = str(env.get('msg') or env.get('message') or '')
+        except Exception:  # noqa: BLE001
+            raw_msg = ''
+        if code == 14051 or '14051' in f'{raw_msg} {data or ""}':
             return True, 'trial 此前已领取（幂等）'
         return False, f'领取 trial 失败 code={code}'
     except Exception as exc:  # noqa: BLE001
         return False, f'领取 trial 异常: {err_text(exc)}'
+
+
+async def init_global_account(
+    auth: dict,
+    region: str | None = None,
+    *,
+    auto_detect: bool = True,
+) -> dict:
+    """国际版账号一站式初始化：地区提交 → overseas/user/register 激活 → 领取 trial。
+
+    为什么必须把三步串成一个原子流程：
+      1. `submit_region` 只写用户属性，`GET /overseas/user/register` 才会真正激活
+         海外账号并开通计费主体；此前登录流在提交地区后直接调 `claim_trial`，漏掉了
+         二次 `registration_status`，导致新号仍报 14017 / 19025。
+      2. 用户未手动选地区时，若 `registration_status` 返回未注册且 `auto_detect=True`，
+         先调 `detect_region` 取回账号所属地区（仅放行白名单），再完成提交、激活与 trial；
+         检测失败或地区不在白名单时安全中止，不伪造国家。
+      3. 国内版直接无操作返回，不发任何出站请求。
+    """
+    if realm_of(auth) != GLOBAL:
+        return {
+            'ok': True,
+            'registered': True,
+            'trial_claimed': False,
+            'region': '',
+            'region_source': '',
+            'activated': False,
+            'message': '国内版无需国际版初始化',
+        }
+
+    reg = str(region or '').strip().upper()
+    if reg:
+        ok_sub, sub_msg = await submit_region(auth, reg)
+        if not ok_sub:
+            return {
+                'ok': False,
+                'registered': False,
+                'trial_claimed': False,
+                'region': reg,
+                'region_source': 'explicit',
+                'activated': False,
+                'message': sub_msg,
+            }
+        # 提交地区后必须再调 overseas/user/register 才真正完成激活
+        ok_reg, reg_msg = await registration_status(auth)
+        if not ok_reg:
+            return {
+                'ok': False,
+                'registered': False,
+                'trial_claimed': False,
+                'region': reg,
+                'region_source': 'explicit',
+                'activated': False,
+                'message': f'{sub_msg}，但注册激活未完成：{reg_msg}',
+            }
+        ok_trial, trial_msg = await claim_trial(auth)
+        return {
+            'ok': ok_trial,
+            'registered': True,
+            'trial_claimed': ok_trial,
+            'region': reg,
+            'region_source': 'explicit',
+            'activated': True,
+            'message': f'{sub_msg}；{trial_msg}',
+        }
+
+    done, status_msg = await registration_status(auth)
+    if done:
+        ok_trial, trial_msg = await claim_trial(auth)
+        return {
+            'ok': ok_trial,
+            'registered': True,
+            'trial_claimed': ok_trial,
+            'region': '',
+            'region_source': 'existing',
+            'activated': False,
+            'message': trial_msg if ok_trial else f'地区注册已完成；{trial_msg}',
+        }
+
+    # 非「未注册」错误（如网络异常、401、未知状态码）：不盲目提交地区
+    if status_msg != _NEEDS_REGION_MSG:
+        return {
+            'ok': False,
+            'registered': False,
+            'trial_claimed': False,
+            'region': '',
+            'region_source': '',
+            'activated': False,
+            'message': status_msg,
+        }
+
+    if not auto_detect:
+        return {
+            'ok': False,
+            'registered': False,
+            'trial_claimed': False,
+            'region': '',
+            'region_source': '',
+            'activated': False,
+            'message': '尚未完成地区注册，请在弹窗中选择地区后重试（否则聊天会报 14017）',
+        }
+
+    ok_det, detected, det_msg = await detect_region(auth)
+    if not ok_det:
+        return {
+            'ok': False,
+            'registered': False,
+            'trial_claimed': False,
+            'region': detected,
+            'region_source': '',
+            'activated': False,
+            'message': f'尚未完成地区注册，自动检测地区失败：{det_msg}；请手动选择地区后重试（否则聊天会报 14017）',
+        }
+
+    ok_sub, sub_msg = await submit_region(auth, detected)
+    if not ok_sub:
+        return {
+            'ok': False,
+            'registered': False,
+            'trial_claimed': False,
+            'region': detected,
+            'region_source': 'detected',
+            'activated': False,
+            'message': sub_msg,
+        }
+
+    ok_reg, reg_msg = await registration_status(auth)
+    if not ok_reg:
+        return {
+            'ok': False,
+            'registered': False,
+            'trial_claimed': False,
+            'region': detected,
+            'region_source': 'detected',
+            'activated': False,
+            'message': f'{sub_msg}，但注册激活未完成：{reg_msg}',
+        }
+
+    ok_trial, trial_msg = await claim_trial(auth)
+    return {
+        'ok': ok_trial,
+        'registered': True,
+        'trial_claimed': ok_trial,
+        'region': detected,
+        'region_source': 'detected',
+        'activated': True,
+        'message': f'已自动检测地区（{detected}）并完成激活；{trial_msg}',
+    }
 
 
 def build_chat_headers_for_account(
@@ -2064,4 +2484,3 @@ def aggregate_chat_sse(
         }],
         'usage': usage,
     }, None
-

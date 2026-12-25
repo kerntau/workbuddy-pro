@@ -7,6 +7,13 @@
 #      首次启动若未设 WB_ADMIN_PASSWORD，会随机生成密码并打印到容器日志：
 #      docker compose logs workbuddy-manager | grep -A2 密码
 #
+# 可选：桌面端账号切换（账号页每行的切换按钮，默认关闭）
+#   1) 自动检测系统、把 auth 路径写进 .env：bash deploy/enable-desktop-switch.sh
+#      （--disable 关闭；--path 手动指定；mac/Windows/Linux 路径自动选）
+#   2) docker compose up -d --build            # 改了 .env 必须重建才生效
+#   3) 账号页切换按钮可用；未设置时挂 /dev/null，按钮置灰并给引导
+#   详见下方 volumes 里 /host-workbuddy-auth 的注释、docs/fork-desktop-switch.md
+#
 # 与宿主机安装（deploy/install.sh + systemd）的区别，见 Dockerfile 顶部说明。
 # 简述：容器版**能**在界面上更新上游 —— 镜像内置了 docker CLI 与 compose 插件，
 # 显式开启 docker.sock 挂载（见下方 volumes 的说明）即可在容器内重建上游容器。
@@ -117,6 +124,19 @@ services:
       # 启动失败时只打精简说明 + 项目栈帧。临时抓请求时设 WB_ACCESS_LOG=1。
       WB_ACCESS_LOG: ${WB_ACCESS_LOG:-0}
       WB_STARTUP_FAILURE_STACK: ${WB_STARTUP_FAILURE_STACK:-1}
+      # 媒体端点独立请求体 / 成品转发上限（MB；任务查询体为字节）。
+      WB_GATEWAY_IMAGE_MAX_BODY_MB: ${WB_GATEWAY_IMAGE_MAX_BODY_MB:-64}
+      WB_GATEWAY_VIDEO_MAX_BODY_MB: ${WB_GATEWAY_VIDEO_MAX_BODY_MB:-16}
+      WB_GATEWAY_VIDEO_TASK_MAX_BODY_BYTES: ${WB_GATEWAY_VIDEO_TASK_MAX_BODY_BYTES:-65536}
+      WB_GATEWAY_VIDEO_CONTENT_MAX_MB: ${WB_GATEWAY_VIDEO_CONTENT_MAX_MB:-256}
+      WB_GATEWAY_IMAGE_RESPONSE_MAX_MB: ${WB_GATEWAY_IMAGE_RESPONSE_MAX_MB:-48}
+      WB_GATEWAY_VIDEO_TASK_RESPONSE_MAX_BYTES: ${WB_GATEWAY_VIDEO_TASK_RESPONSE_MAX_BYTES:-1048576}
+      WB_GATEWAY_VIDEO_MAX_PENDING: ${WB_GATEWAY_VIDEO_MAX_PENDING:-3}
+      WB_GATEWAY_VIDEO_RECONCILE_SECONDS: ${WB_GATEWAY_VIDEO_RECONCILE_SECONDS:-60}
+      WB_GATEWAY_VIDEO_TASK_TTL_SECONDS: ${WB_GATEWAY_VIDEO_TASK_TTL_SECONDS:-86400}
+      WB_GATEWAY_VIDEO_SUBMIT_TTL_SECONDS: ${WB_GATEWAY_VIDEO_SUBMIT_TTL_SECONDS:-300}
+      WB_GATEWAY_MEDIA_CONCURRENCY: ${WB_GATEWAY_MEDIA_CONCURRENCY:-16}
+      WB_GATEWAY_MEDIA_CONCURRENCY_PER_KEY: ${WB_GATEWAY_MEDIA_CONCURRENCY_PER_KEY:-4}
       # 容器内进程的 uid/gid（入口脚本据此对齐挂载目录属主）。留空 = 自动
       # 取挂载目录的属主，通常不用填；想固定下来就填 `stat -c '%u' ./data`
       # 与 `stat -c '%g' ./data` 的两个数字（群晖上常见 1026 / 100）。
@@ -154,6 +174,20 @@ services:
       # 切过去之后数据库不再落在宿主 ./data 里，取文件用：
       #   docker compose cp workbuddy-manager:/app/data/manager.db ./manager.db
       - ${WB_DATA_VOLUME:-./data}:/app/data
+      # WorkBuddy 桌面端登录态目录（切换账号功能需要读写）。容器里的 ~ 是 Linux
+      # 路径，看不到宿主桌面目录，必须把宿主 auth 目录挂进来。在 .env 里设置
+      # WB_DESKTOP_AUTH_HOST 为对应平台的路径，再 docker compose up -d：
+      #   macOS:   ~/Library/Application Support/CodeBuddyExtension/Data/Public/auth
+      #   Windows: ~/AppData/Local/CodeBuddyExtension/Data/Public/auth
+      #   Linux:   ~/.local/share/CodeBuddyExtension/Data/Public/auth
+      # 未设置时挂 /dev/null（is_dir=false），界面会提示引导；只有可写才允许切换。
+      - ${WB_DESKTOP_AUTH_HOST:-/dev/null}:/host-workbuddy-auth
+      # WorkBuddy 5.13.1+ 把登录态迁到了产品配置目录的 auth/（见 .migrated 标记）：
+      #   CN=~/.workbuddy/auth、global=~/.workbuddy-ai/auth
+      # 容器里直接挂到 service 默认会写的位置（HOME=/app），无需额外环境变量。
+      # 旧版本仍读上面的 /host-workbuddy-auth，两个都挂 = 兼容新旧版本。
+      - ${WB_DESKTOP_NEW_AUTH_HOST:-/dev/null}:/app/.workbuddy/auth
+      - ${WB_DESKTOP_NEW_AUTH_GLOBAL_HOST:-/dev/null}:/app/.workbuddy-ai/auth
       # 上游**整个仓库目录**。一次挂载覆盖下面三件事（分开挂子路径会互相重叠，
       # 反而让权限语义变模糊）：
       #   · 读/写上游 config.json —— 管理端「设置」页保存的目标

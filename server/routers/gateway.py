@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 
+import anyio
 import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -23,6 +24,23 @@ from ..routers.security import get_config as get_security_config
 logger = logging.getLogger('workbuddy.gateway')
 
 router = APIRouter(tags=['gateway'])
+
+# 客户端在流式响应中途断开时写进 request_logs.error 的原因（三条流式路径共用）。
+CLIENT_DISCONNECTED = 'client disconnected'
+
+
+def _shielded_cleanup() -> anyio.CancelScope:
+    """返回一个屏蔽取消的作用域，保证流式收尾（关上游 + 记账）一定跑完。
+
+    issue #481：客户端在流式中途断开时，Starlette 的 StreamingResponse 会取消
+    整个响应任务（ASGI spec < 2.4 的 `listen_for_disconnect`）。anyio 取消作用域
+    在任务退出前会在**每个 await 点重新投递** CancelledError：生成器 finally 里
+    第一句 `await resp.aclose()` 就会再次抛出，后面的 `_record()` 与抓包永远走
+    不到。结果是面板请求日志里**一条记录都没有**，上游却留下 Go 的
+    `context canceled` —— 用户完全看不出是谁先断的。shield 让清理与记账跑完，
+    CancelledError 本身仍照常向上传播。
+    """
+    return anyio.CancelScope(shield=True)
 
 
 # 上游 6004 的重置文案：「将在 2026-10-29 16:21:07 UTC+8 重置」。时区后缀必须
@@ -611,7 +629,7 @@ def _response_account(resp: object) -> str | None:
     return str(val).strip() if val else None
 
 
-def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt: int, ct: int, latency: int, ua: str | None, error: str | None, stream: bool, *, credit: float | None = None, first_token: int | None = None, first_frame: int | None = None, usage: dict | None = None, effort: str | None = None, account: str | None = None, account_expected: bool = True) -> None:
+def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt: int, ct: int, latency: int, ua: str | None, error: str | None, stream: bool, *, credit: float | None = None, first_token: int | None = None, first_frame: int | None = None, usage: dict | None = None, effort: str | None = None, account: str | None = None, account_expected: bool = True, protocol: str = 'chat', task_id: str | None = None, task_status: str | None = None, settled: bool | None = None, count_usage: bool = False) -> None:
     """记录调用日志与用量。
 
     credit 为上游返回的真实扣费（usage.credit）。None 表示上游没给，
@@ -660,14 +678,18 @@ def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt:
         #     在日志页伪造出额外行，污染排查。
         # 清洗只影响入库文本，**不影响转发给上游的内容**（body 早已发走）。
         model_clean = db._clean(model, 128)
-        realm = db.realm_of_model(db._clean(mapped, 128) or model_clean)
+        mapped_clean = db._clean(mapped, 128)
+        realm = db.realm_of_model(mapped_clean or model_clean)
+        protocol_clean = protocol if protocol in ('chat', 'responses', 'anthropic', 'image', 'video') else 'chat'
+        if settled is None:
+            settled = not (protocol_clean == 'video' and task_id)
         db.add_request_log(
             ts=log_ts,
             key_id=key['id'] if key else None,
             ip=db._clean(ip, 64),
             model=model_clean,
-            mapped_model=db._clean(mapped, 128),
-            account_expected=int(account_expected and bool(model_clean or mapped)),
+            mapped_model=mapped_clean,
+            account_expected=int(account_expected and bool(model_clean or mapped_clean)),
             status=status,
             prompt_tokens=pt,
             completion_tokens=ct,
@@ -687,6 +709,10 @@ def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt:
             effort=db._clean(effort, 16) if effort else None,
             # 客户端渠道（issue #233）：UA 归类，供日志页按来源排查限流来源。
             channel=client_channel(ua),
+            protocol=protocol_clean,
+            task_id=db._clean(task_id, 256) if task_id else None,
+            task_status=db._clean(task_status, 32) if task_status else None,
+            settled=bool(settled),
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning('写入请求日志失败（不影响请求）: %s', exc)
@@ -698,7 +724,7 @@ def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt:
             # credit 一并传入：密钥的**积分额度**（issue #27）靠它累计。
             # 原先只记 token，积分用量就永远是 0，超限判定无从谈起。
             keysvc.touch(key, ip, total, credit)
-            if total or credit:
+            if count_usage or total or credit:
                 # cache 两段与时刻一并传入（issue #380）：费用要按命中价 /
                 # 未命中价、以及高峰 / 空闲两档分别计价，缺任一样就只能估成
                 # 「整段输入按未命中价」，长对话会高估好几倍。
@@ -727,8 +753,9 @@ def _global_ip_blocked(ip: str) -> bool:
 
 
 def _authorize(request: Request, model: str | None,
-               *, is_model_list: bool = False,
-               mapped: str | None = None) -> tuple[dict | None, str, JSONResponse | None]:
+               *, is_model_list: bool = False, video_task_read: bool = False,
+               mapped: str | None = None,
+               protocol: str = 'chat') -> tuple[dict | None, str, JSONResponse | None]:
     """返回 (key, ip, error_response)。
 
     mapped：`model` 经「模型映射」后的名字。**默认在这里算**，因为版本归属判的
@@ -763,7 +790,7 @@ def _authorize(request: Request, model: str | None,
     if _global_ip_blocked(ip):
         _log_ip(ip, path, True, ua, 'ip_blocked')
         _record(key, ip, model or '', mapped or '', 403, 0, 0, 0, ua, 'IP 被拦截', False,
-                account_expected=False)
+                account_expected=False, protocol=protocol)
         return None, ip, _oai_error(f'来源 IP {ip} 被安全策略拦截', 403, 'permission_error', 'ip_blocked')
 
     # 注意这一行**在密钥校验之前**：密钥层面的拒绝（停用 / 过期 / 配额用尽 /
@@ -771,14 +798,14 @@ def _authorize(request: Request, model: str | None,
     # 「已放行」而请求其实失败了 —— 用户对着「已放行」找问题，方向直接跑偏。
     # 因此校验失败时改写这一行为拦截（见下），放行时才落「已放行」。
     reason = keysvc.validate(key, ip, model, is_model_list=is_model_list,
-                             mapped_model=mapped)
+                             mapped_model=mapped, video_task_read=video_task_read)
     if reason:
         # 状态码由 keysvc 决定，不再一律 403：一批客户端（DeepSeek Harness 等）
         # 把 401/403 统一显示成「API 密钥无效」，一律 403 会把「密钥版本不匹配」
         # 这种配置问题说成密钥坏了，用户便反复重建密钥（issue #18）。
         _record(key, ip, model or '', mapped or '',
                 getattr(reason, 'status', 403), 0, 0, 0, ua, reason, False,
-                account_expected=False)
+                account_expected=False, protocol=protocol)
         _log_ip(ip, path, True, ua, _key_reject_code(reason, is_model_list))
         reject_status = getattr(reason, 'status', 403)
         return None, ip, _oai_error(
@@ -793,7 +820,7 @@ def _authorize(request: Request, model: str | None,
     if limited:
         msg = f'请求过于频繁（{RATE_WINDOW}s 内超过 {RATE_MAX_PER_MIN} 次）'
         _record(key, ip, model or '', mapped or '', 429, 0, 0, 0, ua, msg, False,
-                account_expected=False)
+                account_expected=False, protocol=protocol)
         _log_ip(ip, path, True, ua, 'rate_limited')
         return None, ip, _oai_error(msg, 429, 'rate_limit_error', 'rate_limit_exceeded',
                                     retry_after=RATE_WINDOW)
@@ -876,21 +903,29 @@ def _upstream_hint(upstream: dict | None) -> str:
     if not base:
         return ''
     try:
-        host = urlsplit(base).hostname
+        parts = urlsplit(base)
+        host = parts.hostname
+        if not host:
+            return ''
+        # 报错只回显排障必需的 scheme/host/port/path；userinfo、query、fragment
+        # 可能带上游凭据或签名，绝不能出现在客户端响应与请求日志里。
+        hostname = f'[{host}]' if ':' in host else host
+        netloc = hostname + (f':{parts.port}' if parts.port else '')
+        safe_base = f'{parts.scheme}://{netloc}{parts.path}'
     except ValueError:
-        host = None
+        return ''
     proxy = config.effective_http_proxy()
     if proxy and host:
         if config._is_internal_host(host):       # noqa: SLF001 —— 与转发判断同一份实现
-            return f'（本次请求的上游：{base}；该地址属内网/本机，这一跳直连）'
+            return f'（本次请求的上游：{safe_base}；该地址属内网/本机，这一跳直连）'
         masked = proxyroutes.mask_url(proxy)
-        return (f'（本次请求的上游：{base}；这一跳会经出口代理 {masked} —— '
+        return (f'（本次请求的上游：{safe_base}；这一跳会经出口代理 {masked} —— '
                 f'代理到不了这个地址就会 502）')
-    return f'（本次请求的上游：{base}）'
+    return f'（本次请求的上游：{safe_base}）'
 
 
 def _upstream_for(key: dict | None, *, ip: str, model: str, mapped: str,
-                  ua: str | None) -> tuple[dict | None, JSONResponse | None]:
+                  ua: str | None, protocol: str = 'chat') -> tuple[dict | None, JSONResponse | None]:
     """按密钥解析本次请求该走哪个上游；不可用时返回**明确报错**。
 
     不静默回落默认上游的原因见 upstreamsvc 模块注释第 2 条：那把密钥本应只碰
@@ -901,7 +936,7 @@ def _upstream_for(key: dict | None, *, ip: str, model: str, mapped: str,
         return upstreamsvc.resolve_for_key(key), None
     except upstreamsvc.UpstreamUnavailable as exc:
         _record(key, ip, model, mapped, 503, 0, 0, 0, ua, str(exc), False,
-                account_expected=False)
+                account_expected=False, protocol=protocol)
         # 这里不加 _upstream_hint：本函数讲的是「密钥绑定的上游不可用」，作用域里
         # 也没有那个上游对象 —— 报出默认上游的地址只会把人带偏（异常文本已经说清
         # 是哪个分组、该启用还是改绑）。
@@ -1571,7 +1606,7 @@ async def _chat(request: Request, upstream_path: str):
                 # 客户端已经走了就没必要继续占着上游连接与并发名额：断开上游、
                 # 结束生成器。`is_disconnected` 是非阻塞的，每块查一次成本可忽略。
                 if await request.is_disconnected():
-                    error_text = 'client disconnected'
+                    error_text = CLIENT_DISCONNECTED
                     break
                 piece = chunk.decode('utf-8', errors='ignore')
                 raw_stream.feed(piece)
@@ -1619,25 +1654,39 @@ async def _chat(request: Request, upstream_path: str):
                 if saw_content and first_token_ms is None:
                     first_token_ms = int((time.time() - started) * 1000)
                 yield chunk
+        except (asyncio.CancelledError, GeneratorExit):
+            # 客户端断开：Starlette 取消响应任务（CancelledError），或流被提前
+            # aclose（GeneratorExit）。两者都不是上游故障，而是客户端先走了
+            # （issue #481：上游 Go 侧此时只会记一行 `context canceled`）。
+            if error_text is None:
+                error_text = CLIENT_DISCONNECTED
+            raise
         finally:
-            await resp.aclose()
-            await client.aclose()
-            latency = int((time.time() - started) * 1000)
-            pt = int(usage.get('prompt_tokens') or 0)
-            ct = int(usage.get('completion_tokens') or 0)
-            _record(
-                key, ip, requested_model or '', mapped or '', status_code, pt, ct,
-                latency, ua, error_text, True, usage=usage,
-                first_token=first_token_ms, first_frame=first_frame_ms, effort=effort,
-                account=picked_account,
-            )
-            tap_svc.capture(
-                body=client_body, headers=request.headers.items(), key=key, ua=ua,
-                path=upstream_path, protocol='chat', status=status_code,
-                latency_ms=latency, first_token_ms=first_token_ms, stream=True,
-                text=raw_stream.text(), usage=usage, error=error_text,
-                upstream_body=body, upstream_headers=up_headers, trace_id=trace_id,
-            )
+            with _shielded_cleanup():
+                await resp.aclose()
+                await client.aclose()
+                latency = int((time.time() - started) * 1000)
+                if error_text == CLIENT_DISCONNECTED:
+                    # 写进服务端日志，让 `docker logs` 也能直接区分是谁断的；
+                    # 不是服务端崩溃，别让它看起来像上游故障。
+                    logger.warning(
+                        '客户端断开连接，已中止转发并关闭上游连接（model=%s，耗时 %dms）',
+                        requested_model or mapped or '', latency)
+                pt = int(usage.get('prompt_tokens') or 0)
+                ct = int(usage.get('completion_tokens') or 0)
+                _record(
+                    key, ip, requested_model or '', mapped or '', status_code, pt, ct,
+                    latency, ua, error_text, True, usage=usage,
+                    first_token=first_token_ms, first_frame=first_frame_ms, effort=effort,
+                    account=picked_account,
+                )
+                tap_svc.capture(
+                    body=client_body, headers=request.headers.items(), key=key, ua=ua,
+                    path=upstream_path, protocol='chat', status=status_code,
+                    latency_ms=latency, first_token_ms=first_token_ms, stream=True,
+                    text=raw_stream.text(), usage=usage, error=error_text,
+                    upstream_body=body, upstream_headers=up_headers, trace_id=trace_id,
+                )
 
     return StreamingResponse(generator(), status_code=status_code, media_type=content_type)
 
@@ -1733,17 +1782,22 @@ async def tools_search(request: Request):
     if err:
         return err
 
-    try:
-        body = await request.json()
-    except Exception:  # noqa: BLE001
-        _record(key, ip, '', '', 400, 0, 0, 0, ua, '请求体不是合法 JSON', False,
-                account_expected=False)
-        return _oai_error('请求体必须是 JSON 对象', 400, 'invalid_request_error', 'invalid_body')
-
-    if not isinstance(body, dict):
-        _record(key, ip, '', '', 400, 0, 0, 0, ua, '请求体不是 JSON 对象', False,
-                account_expected=False)
-        return _oai_error('请求体必须是 JSON 对象', 400, 'invalid_request_error', 'invalid_body')
+    # Use the shared streaming reader so this endpoint observes the same actual
+    # body-size cap as chat, Responses, and Anthropic.  Calling request.json()
+    # here buffers the complete body before parsing and lets one authenticated
+    # request bypass the gateway's memory-exhaustion guard.
+    body, body_error = await _read_json_body(request)
+    if body_error:
+        if body_error.status_code == 400:
+            # 保持 /v1/tools/search 既有错误契约：非法 JSON 与非对象 JSON
+            # 都返回 400 + invalid_body，不能因为复用共享读取器变成 code=null。
+            _record(key, ip, '', '', 400, 0, 0, 0, ua,
+                    '请求体不是合法 JSON 或不是 JSON 对象', False, account_expected=False)
+            return _oai_error('请求体必须是 JSON 对象', 400,
+                              'invalid_request_error', 'invalid_body')
+        _record(key, ip, '', '', body_error.status_code, 0, 0, 0, ua,
+                '请求体超限', False, account_expected=False)
+        return body_error
 
     query = str(body.get('query') or '').strip()
     if not isinstance(body.get('query'), str) or not query:

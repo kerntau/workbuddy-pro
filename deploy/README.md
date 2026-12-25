@@ -129,7 +129,7 @@ docker compose -f docker-compose.full.yml up -d
 └── workbuddy2api/   上游 config.json、auths/、data/
 ```
 
-三点注意：
+四点注意：
 
 - **数据根必须是宿主目录**，不能用命名卷 —— 上游服务挂的是
   `<数据根>/workbuddy2api` 这个子路径，命名卷不支持子路径。
@@ -137,6 +137,22 @@ docker compose -f docker-compose.full.yml up -d
   `127.0.0.1:7864`（同样要放在反向代理之后）。
 - 用这个文件后，上游升级 = 改 `WB_UPSTREAM_IMAGE` 的版本号再 `up -d`；
   面板「一键更新」里的上游源码同步那一步对镜像部署无效，这是预期行为。
+- 默认**不挂 `docker.sock`**：请求日志的「账号回填」依赖 `docker logs`，自动重载
+  上游与界面一键更新也需要它。需要这些功能时，取消 `docker-compose.full.yml` 里
+  `docker.sock` 挂载那一行的注释并重建管理端容器
+  （`docker compose -f docker-compose.full.yml up -d workbuddy-manager`）；
+  入口脚本会自动把 socket 的属组授予业务进程，不必手工填 `DOCKER_GID`。
+  不挂时这些功能会如实降级 —— 账号列保持空白，其余功能不受影响。
+
+**可选：桌面端账号切换**（默认关闭）。要用账号页的切换按钮，在 `.env` 里设置
+`WB_DESKTOP_AUTH_HOST` 为宿主 auth 目录（full compose 已预置挂载，未设置时挂
+`/dev/null`，按钮置灰并给引导）：
+
+```dotenv
+# Windows: ~/AppData/Local/CodeBuddyExtension/Data/Public/auth
+# macOS:   ~/Library/Application Support/CodeBuddyExtension/Data/Public/auth
+WB_DESKTOP_AUTH_HOST=/Users/you/Library/Application Support/CodeBuddyExtension/Data/Public/auth
+```
 
 ### 许可
 
@@ -402,7 +418,10 @@ location /workbuddy-manager/ {
 > 会在本机编译上游，属于磁盘 IO 密集型操作。建议 **2 核 2G + SSD**，并尽量在低峰
 > 执行；1.7G 内存 / 普通云盘在业务繁忙时可能被构建 IO 打满（SSH 也会卡）。
 > 这类机器建议改用**镜像模式**：更新只需拉取新镜像，不在本机编译。更新器会在
-> 内存/磁盘偏低时打印警告，但不会替你自动中止。
+> 内存/磁盘偏低、或当前磁盘 IO 等待偏高时打印警告，但不会替你自动中止。
+> 若重建中途失败（被打断、磁盘写满、整机失去响应），上游标识会保持旧值，界面会
+> 继续提示「随包上游与本机不一致」——按日志里的原因处理完重试更新即可，重试时
+> 会重新构建容器。
 >
 > 上游更新会自动把端口绑定重新收敛为 `127.0.0.1`，避免上游仓库里的
 > `7863:7863` 覆盖本项目的安全基线。
@@ -519,19 +538,32 @@ docker compose up -d --build workbuddy-manager
 所以这一步既能救砖、也能把镜像升到最新。`./data` 与 `../workbuddy2api` 都是挂载卷，
 不会被覆盖。
 
-#### 容器内操作 docker（更新上游 / 重载配置）
+#### 容器内操作 docker（账号回填 / 更新上游 / 重载配置）
 
-容器以 uid 10001 运行，而宿主的 `/var/run/docker.sock` 通常归 `root:docker`
-（GID 998/999）—— 不在那个组里就是 `permission denied`。compose 已用 `group_add`
-引用 `DOCKER_GID`，把本机的真实值填进 `.env` 即可：
+**默认不挂 docker.sock**：挂上它等于把宿主 root 权限交给管理端容器（`docker run -v /:/host`
+即可拿到宿主文件系统），这不该是默认状态。需要「请求日志的账号回填（读上游日志）/
+保存设置后自动重载上游容器 / 一键更新上游」这些界面功能时，再显式开启：
+
+1. 在所用 compose 文件（`docker-compose.yml` 或 `docker-compose.full.yml`）里，
+   取消 `docker.sock` 挂载那一行的注释；
+2. 重建管理端容器：
+
+```bash
+docker compose up -d workbuddy-manager
+# 用全套部署时：
+docker compose -f docker-compose.full.yml up -d workbuddy-manager
+```
+
+容器入口脚本在降权前会自动读取 `/var/run/docker.sock` 的属组并授予业务进程，
+**不必手工填 `DOCKER_GID`**。如果你想显式使用 `group_add`，取消 compose 里对应
+注释并把宿主 socket 的真实 GID 写进 `.env`：
 
 ```bash
 echo "DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)" >> .env
-docker compose up -d workbuddy-manager
 ```
 
-不配也不会静默失败：更新上游时会提示你去取真实 GID。完全不想要容器操作 docker
-的话，把 compose 里挂 `docker.sock` 那一行注释掉即可，相关功能会如实降级。
+不挂 socket 时相关功能会如实降级：更新上游会提示到宿主机执行
+`docker compose ...`，账号回填的诊断会给出上述开启步骤，不会静默失败。
 
 ---
 
@@ -840,6 +872,16 @@ WB2API_START_SCRIPT=C:/path/to/workbuddy2api/start-workbuddy2api.cmd
 WB2API_STOP_SCRIPT=C:/path/to/workbuddy2api/stop-workbuddy2api.cmd
 WB2API_LOG_FILE=C:/path/to/workbuddy2api/data/server.err.log
 ```
+
+**可选：桌面端账号切换**（默认关闭）。要用账号页的切换按钮，在 `.env` 里加一行
+（Windows 图形安装器的「启用 WorkBuddy 桌面端账号切换」勾选会自动写它）：
+
+```dotenv
+WB_DESKTOP_AUTH_DIR=C:/Users/<you>/AppData/Local/CodeBuddyExtension/Data/Public/auth
+```
+
+不设置时 service 也会自动探测该标准路径；显式写入便于覆盖/排查。本机没装桌面端时
+按钮置灰并给引导，不影响其它功能。
 
 > **两路日志别配混**：上游把日志分成两路，面板也分别读取，所以「某个页面没数据」
 > 先看是不是指错了变量：

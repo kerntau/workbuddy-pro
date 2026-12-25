@@ -131,6 +131,71 @@ export ANTHROPIC_MODEL=glm-5.2
 模型名与 OpenAI 侧**同一套**（含 `global:` 前缀的版本规则与密钥版本隔离），
 `/v1/messages/count_tokens` 亦可用。
 
+> **Claude Code 提示「context assumed to be 200k tokens」（#484）**
+>
+> Claude Code 只认自己内置的模型名清单。给它一个清单之外的名字（`glm-5.2`、
+> `cn:deepseek-v4.1-flash` 这类上游名），它会提示
+> `Model "…" isn't recognized · context assumed to be 200k tokens · update Claude Code`，
+> 并**按 200k 规划上下文**。这不是上游或网关把窗口砍到了 200k，而是客户端不敢往里
+> 塞更多 —— 是客户端行为，网关无法改写。（`/v1/models` 里确实带 `context_length`，
+> 取自上游模型目录，但那是 OpenAI 协议，走 `/v1/messages` 的 Claude Code 不读它。）
+>
+> 绕过办法：在「设置 → 模型映射」里**反向**加一条，让下游看到的是 Claude 认识的
+> 名字，网关再换成真实模型：
+>
+> ```
+> claude-sonnet-4-5-20250929  →  glm-5.2
+> ```
+>
+> 然后把 Claude Code 的模型设成 `claude-sonnet-4-5-20250929`。这样客户端按内置清单里
+> 该模型的窗口来规划，网关按映射表把请求换成 `glm-5.2` 发给账号池；请求日志的
+> 「映射后模型」记的仍是真实模型，排查不受影响。
+>
+> 若映射后仍提示 200k，说明这个名字不在你装的 Claude Code 那版清单里 —— 换一个更
+> 通用的名字（例如 `claude-sonnet-4-5`）或升级 Claude Code。
+
+</details>
+
+<details>
+<summary><b>生图 / 改图 / 视频生成</b></summary>
+
+先确认所选上游支持图片和视频生成。使用随包网关时，面板和网关都要更新。仅升级面板时，旧网关可能返回 404。以下模型名仅作示例，请替换为账号可用的模型。
+
+媒体模型在 `/v1/models` 里单独带 `image_generation` / `video_generation` 标记，不要把它们当聊天模型调用。
+模型中心 `/models` 也会显示「生图 / 视频」类型徽章、数量统计和类型筛选；聊天测试台只列出聊天模型。生图 / 视频模型取自腾讯配置目录的全量清单（与官方客户端同源；它们不出现在客户端的对话菜单里），生视频台默认选中官方的默认视频模型。腾讯没有下发某一类媒体模型时，才会用官方客户端随包 `product.json` 里的内置模型补上这一类，并在来源标注中注明；内置条目只解决“目录里看不到”，能否真正调用仍取决于账号权限和上游返回。
+
+点徽章或二级导航进入 **生图台** `/image-studio` 与 **生视频台** `/video-studio`：选模型、写提示词，可选打开「提示词优化」（用任一聊天模型把描述改写得更出片，结果回填输入框可再手改），然后生成图片，或提交视频任务并自动轮询进度、完成后在线播放或下载。生图台不带参考图时列的是文生图模型，带上参考图后自动换成图生图模型（与官方客户端按目录标签分别选模型一致）。生视频台的输入图（首帧、尾帧、参考图）每一边需在 256 到 5760 像素之间，过小或过大的图会在上传时等比缩放并提示。两者都真实消耗积分，仅管理员可用。预览、播放与下载都由浏览器直连成品所在的存储，成品的字节不经过面板转发（面板只负责提交任务和查询进度）。生成记录与选过的提示词优化模型保存在当前浏览器里（按版本分开，换浏览器或清除浏览器数据即清空）；成品本身是上游的临时直链，约 12 小时后失效，过期后记录仍在但无法再预览、播放或下载，要保存请及时下载。
+
+面板通过反向代理访问时，这两个台的写请求会校验来源：反代若改写了 `Host`，以浏览器的同源声明为准。使用不发送该声明的旧浏览器时，请让反代透传 `Host` 与 `X-Forwarded-Proto`，或把面板的公网来源填进 `WB_CORS_ORIGINS`，否则会提示「请求 Origin 与面板来源不一致」。
+
+```bash
+# 文生图
+curl https://wb.example.com/v1/images/generations \
+  -H "Authorization: Bearer wbk_xxxxxxxx" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"cn:hunyuan-image-alpha","prompt":"一只猫"}'
+
+# 图生图（JSON）
+curl https://wb.example.com/v1/images/edits \
+  -H "Authorization: Bearer wbk_xxxxxxxx" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"cn:hunyuan-image-alpha-edit","prompt":"改成蓝色","image":["https://example.com/a.png"]}'
+
+# 提交视频任务；wait=false 先拿 task_id
+curl https://wb.example.com/v1/videos \
+  -H "Authorization: Bearer wbk_xxxxxxxx" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"cn:minimax-video-h3","prompt":"一只猫在草地上奔跑","seconds":4,"wait":false}'
+
+# 查询 / 下载
+curl https://wb.example.com/v1/videos/TASK_ID \
+  -H "Authorization: Bearer wbk_xxxxxxxx"
+curl -L https://wb.example.com/v1/videos/TASK_ID/content \
+  -H "Authorization: Bearer wbk_xxxxxxxx" -o out.mp4
+```
+
+生成会消耗积分，实际用量取决于模型和参数，以回执中的 `usage.credit` 为准。视频任务与提交它的 API Key 绑定；清空请求日志后，旧任务会返回 `404 task_not_found`。
+
 </details>
 
 <details>

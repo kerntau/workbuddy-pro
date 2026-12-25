@@ -12,9 +12,9 @@
 
 ## 功能
 
-- 扫码添加账号，定时签到、保活与账号分组。
-- OpenAI 兼容接口，多密钥、额度、IP 与模型白名单。
-- 用量统计、调用日志、可视化配置与备份。
+- 扫码添加账号，定时签到（国内版 / 国际版）、保活与账号分组；支持批量停用 / 启用 / 删除与一键切换 WorkBuddy 桌面端账号。
+- OpenAI 兼容接口（Chat / Responses / Anthropic Messages），支持生图、图生图与视频生成；多密钥、额度、IP 与模型白名单。
+- 模型中心、用量统计、调用日志、可视化配置与备份。
 
 ## 快速开始
 
@@ -41,6 +41,8 @@ sudo cat /opt/workbuddy-pro/data/initial-admin-password.txt
 ```
 
 已有旧目录 `/opt/workbuddy-manager` 时会沿用，实际路径以脚本输出为准。重跑保留配置与账号。手动安装请下载 `workbuddy-pro-vX.Y.Z.tar.gz`（含前端和上游），校验同名 `.sha256` 后解压，运行 `sudo bash deploy/install.sh`。
+
+需要把账号池中的账号一键切换到本机 WorkBuddy 桌面端登录态时，可在原生部署安装脚本后追加 `--enable-desktop-switch`（默认关闭）。Docker 部署请在 `.env` 中设置 `WB_DESKTOP_AUTH_HOST`，并把宿主 auth 目录挂载到容器的 `/host-workbuddy-auth`；完整说明见[部署指南](deploy/README.md)。
 
 ## 文档
 

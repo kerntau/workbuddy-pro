@@ -12,9 +12,9 @@
 
 ## Features
 
-- QR account onboarding, scheduled check-ins, keepalive and account groups.
-- OpenAI-compatible APIs, multiple keys, quotas, IP and model allowlists.
-- Usage statistics, request logs, visual configuration and backups.
+- QR account onboarding, scheduled check-ins (CN & global), keepalive and account groups; bulk disable / enable / delete and one-click WorkBuddy desktop account switching.
+- OpenAI-compatible APIs (Chat / Responses / Anthropic Messages) plus image generation, image editing and video generation; multiple keys, quotas, IP and model allowlists.
+- Model centre, usage statistics, request logs, visual configuration and backups.
 
 ## Quick start
 
@@ -41,6 +41,8 @@ sudo cat /opt/workbuddy-pro/data/initial-admin-password.txt
 ```
 
 Existing `/opt/workbuddy-manager` installations are reused; check the printed path. Reruns preserve configuration and accounts. For manual installation, download `workbuddy-pro-vX.Y.Z.tar.gz` (includes the frontend and upstream), verify its `.sha256`, extract it and run `sudo bash deploy/install.sh`.
+
+To switch pool accounts into the local WorkBuddy desktop session, rerun the native installer with `--enable-desktop-switch` (disabled by default). For Docker, set `WB_DESKTOP_AUTH_HOST` in `.env` and mount the host auth directory into the container at `/host-workbuddy-auth`; see the [deployment guide](deploy/README.md) for details.
 
 ## Documentation
 

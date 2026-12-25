@@ -1,4 +1,4 @@
-import axios, {AxiosError} from 'axios';
+import axios, {AxiosError, type AxiosRequestConfig} from 'axios';
 import {BASE_PATH} from './base-path';
 import {t, tp} from './i18n';
 import type {Realm} from './realm-context';
@@ -94,6 +94,9 @@ import type {
   WatchdogSaveResult,
   WatchdogStatus,
   WatchdogVerdict,
+  StudioImageResult,
+  StudioOptimizeResult,
+  StudioVideoTask,
 } from './types';
 
 export const http = axios.create({
@@ -167,8 +170,8 @@ http.interceptors.response.use(
 
 const get = async <T>(url: string, params?: Record<string, unknown>): Promise<T> =>
   (await http.get<T>(url, {params})).data;
-const post = async <T>(url: string, body?: unknown): Promise<T> =>
-  (await http.post<T>(url, body)).data;
+const post = async <T>(url: string, body?: unknown, config?: AxiosRequestConfig): Promise<T> =>
+  (await http.post<T>(url, body, config)).data;
 const patch = async <T>(url: string, body?: unknown): Promise<T> =>
   (await http.patch<T>(url, body)).data;
 const put = async <T>(url: string, body?: unknown): Promise<T> =>
@@ -370,6 +373,44 @@ export const accountApi = {
     post<{ok: boolean; file: string; disabled: boolean; changed: boolean;
           reload_triggered: boolean; message: string}>(
       `/api/accounts/${encodeURIComponent(file)}/disabled${groupQs(upstreamId)}`, {disabled}),
+  /**
+   * 批量临时停用 / 启用账号（issue #553）。
+   *
+   * 逐账号复用单账号路径（优先上游状态位，不行回退改名）；单个失败不中断整批，
+   * 结果逐条返回。改名回退所需的上游重载由后端在整批结束后统一触发一次。
+   */
+  batchSetDisabled: (files: string[], disabled: boolean, upstreamId?: number | null,
+                     reason?: string) =>
+    post<{
+      ok: boolean;
+      total: number;
+      succeeded: number;
+      failed: number;
+      disabled: boolean;
+      results: {
+        ok: boolean;
+        file: string;
+        changed?: boolean;
+        disabled?: boolean;
+        via?: string;
+        bit_code?: string;
+        reload_triggered?: boolean;
+        message?: string;
+      }[];
+      reload_triggered: boolean;
+    }>('/api/accounts/batch-disabled', {
+      files, disabled, reason, upstream_id: upstreamId ?? undefined,
+    }),
+  /** 批量删除账号（issue #553）：不可逆，删除凭证文件；单条失败不中断整批。 */
+  batchRemove: (files: string[], upstreamId?: number | null) =>
+    post<{
+      ok: boolean;
+      total: number;
+      succeeded: number;
+      failed: number;
+      results: {ok: boolean; file: string; uid?: string; message?: string}[];
+      reload_triggered: boolean;
+    }>('/api/accounts/batch-delete', {files, upstream_id: upstreamId ?? undefined}),
   checkin: (file: string, upstreamId?: number | null) =>
     post<{
       code: number;
@@ -413,15 +454,19 @@ export const accountApi = {
       succeeded: number;
       /** 今天已签到、本次被跳过的账号数（没打上游请求） */
       already: number;
-      /** 不适用的账号数（国际版没有签到体系）。它既不算成功也不算失败 */
+      /** 不适用/不支持签到的账号数（如企业账号）。它既不算成功也不算失败 */
       skipped: number;
       /** 已设置「不参与定时任务」而跳过的账号数（issue #437，单列） */
       skip_tasks: number;
+      /** 已禁用、登录态失效或令牌过期而跳过（不发请求）的账号数 */
+      inactive: number;
       results: {
         nickname: string; ok: boolean; message: string;
-        code?: number; skipped?: boolean; already?: boolean;
+        code?: number; skipped?: boolean; inactive?: boolean; already?: boolean;
       }[];
-    }>('/api/accounts/checkin-all' + groupQs(upstreamId)),
+    }>('/api/accounts/checkin-all' + groupQs(upstreamId), undefined,
+       // 批量已改为逐号随机错峰（默认 5–15 秒/号），几十上百个号会超过全局 60 秒。
+       {timeout: 30 * 60 * 1000}),
   /** 签到记录（分页）。days 用于时间范围筛选 */
   checkinLogs: (limit = 20, offset = 0, uid?: string, days?: number, realm?: Realm) =>
     get<CheckinLogPage>('/api/checkin-logs', {limit, offset, uid, days, realm}),
@@ -439,6 +484,31 @@ export const accountApi = {
   refresh: (file: string, upstreamId?: number | null) =>
     post<{ok: boolean; message: string}>(
       `/api/accounts/${encodeURIComponent(file)}/refresh${groupQs(upstreamId)}`),
+  /**
+   * 把该账号切换到 WorkBuddy 桌面端登录态。
+   * 这是高危操作：会顶掉桌面端当前登录的账号（需要会话管理员）。
+   * product 省略时按账号的 realm/domain 自动推断 cn / global。
+   */
+  switchDesktop: (file: string, upstreamId?: number | null,
+                  product?: 'cn' | 'global') =>
+    post<{ok: boolean; message: string; uid: string; product: string;
+          auth_file: string; reload_triggered: boolean}>(
+      `/api/accounts/${encodeURIComponent(file)}/switch-desktop${groupQs(upstreamId)}`,
+      product ? {product} : {}),
+  /** 桌面端登录态状态：是否挂载/可写、当前登录 uid、是否可切回。 */
+  desktopStatus: () =>
+    get<{ok: boolean; mounted: boolean; writable: boolean; auth_dir: string;
+         hint: string; products: Record<'cn' | 'global', {
+           current_uid: string; current_nickname: string;
+           can_restore: boolean; restore_uid: string; restore_nickname: string;
+         }>}>('/api/desktop-status'),
+  /** 把桌面端切回切换前的原账号。 */
+  restoreDesktop: (file: string, product: 'cn' | 'global',
+                   upstreamId?: number | null) =>
+    post<{ok: boolean; message: string; uid: string; product: string;
+          reload_triggered: boolean}>(
+      `/api/accounts/${encodeURIComponent(file)}/switch-desktop/restore${groupQs(upstreamId)}`,
+      {product}),
   /** 账号 × 模型主动探测（issue #270）：files 为账号文件名，models 为模型 id。 */
   probeModels: (files: string[], models: string[], upstreamId?: number | null) =>
     post<ProbeModelsResponse>(`/api/accounts/probe-models${groupQs(upstreamId)}`,
@@ -553,6 +623,48 @@ export const playgroundApi = {
   /** 指定版本的可选模型 + 各自支持的推理档位（与模型中心同源） */
   models: (realm: Realm = 'cn') =>
     get<PlaygroundModels>('/api/playground/models', {realm}),
+};
+
+/* ── 生图台 / 生视频台 ─────────────────────────────── */
+//
+// 这两个台用的是**管理员登录态**通道（`/api/studio/*`），不需要 API Key —— 与
+// 聊天测试台同一形态。调用会真实消耗积分，因此全部端点都是管理员专属。
+//
+// 超时单独放大：默认 60 秒是给普通管理接口的，而一次生图实测要几十秒到一分多钟，
+// 走默认超时会「图还没出来就报网络错误」。
+const STUDIO_TIMEOUT = 300000;
+
+export const studioApi = {
+  /** 用聊天模型把原始描述改写成更出片的提示词（可选的一步） */
+  optimizePrompt: async (body: {
+    prompt: string;
+    kind: 'image' | 'video';
+    model: string;
+    realm: Realm;
+  }) =>
+    (await http.post<StudioOptimizeResult>('/api/studio/optimize-prompt', body,
+      {timeout: STUDIO_TIMEOUT})).data,
+  /** 文生图：同步返回 */
+  generateImage: async (body: Record<string, unknown>) =>
+    (await http.post<StudioImageResult>('/api/studio/images', body,
+      {timeout: STUDIO_TIMEOUT})).data,
+  /** 图生图：同步返回（`image` 传 data URL） */
+  editImage: async (body: Record<string, unknown>) =>
+    (await http.post<StudioImageResult>('/api/studio/images/edits', body,
+      {timeout: STUDIO_TIMEOUT})).data,
+  /** 提交视频任务：立刻拿 task_id，由界面轮询进度 */
+  submitVideo: async (body: Record<string, unknown>) =>
+    (await http.post<StudioVideoTask>('/api/studio/videos', body,
+      {timeout: STUDIO_TIMEOUT})).data,
+  /** 查询视频任务进度 */
+  videoTask: (taskId: string) =>
+    get<StudioVideoTask>(`/api/studio/videos/${encodeURIComponent(taskId)}`),
+  /**
+   * 由面板转发成品字节的地址。生视频台**不再用它**：播放与下载走任务回执里的签名
+   * 直链，由浏览器直连成品所在的存储；这里保留给确实需要经过面板的场景。
+   */
+  videoContentUrl: (taskId: string) =>
+    `${BASE_PATH}/api/studio/videos/${encodeURIComponent(taskId)}/content`,
 };
 
 /* ── API 密钥 ───────────────────────────────────────── */

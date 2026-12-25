@@ -61,10 +61,12 @@ export default function RootLayout({
   return (
     <html
       lang="zh-CN"
-      className={`${inter.variable} ${notoSansSC.variable} hide-scrollbar font-sans`}
+      className={`${inter.variable} ${notoSansSC.variable} scroll-slim font-sans`}
       suppressHydrationWarning
     >
-      <body className={`${inter.variable} ${notoSansSC.variable} hide-scrollbar font-sans antialiased`}>
+      <body
+        className={`${inter.variable} ${notoSansSC.variable} scroll-slim font-sans antialiased`}
+      >
         <ThemeProvider
           attribute="class"
           defaultTheme="system"

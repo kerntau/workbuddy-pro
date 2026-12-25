@@ -28,10 +28,12 @@ import {
   StickyNote,
   Scale,
   ListX,
-  FolderInput,
-  TriangleAlert,
-  ScanSearch,
-} from 'lucide-react';
+   FolderInput,
+   TriangleAlert,
+   ScanSearch,
+   MonitorSmartphone,
+   Undo2,
+ } from 'lucide-react';
 import {useHeartbeat} from '@/lib/use-heartbeat';
 import {useAsyncAll} from '@/lib/use-async-data';
 import {notify} from '@/lib/toast';
@@ -91,7 +93,6 @@ import {AccountModelLimitsDialog} from '@/components/common/accounts/AccountMode
 import {AccountTaskDialog} from '@/components/common/accounts/AccountTaskDialog';
 import {ReloginQueueDialog} from '@/components/common/accounts/ReloginQueue';
 import {ModelProbeDialog} from '@/components/common/accounts/ModelProbeDialog';
-import {AccountRiskWarnings} from '@/components/common/accounts/AccountRiskWarnings';
 import {useAuth} from '@/lib/auth-context';
 import {useRealm} from '@/lib/realm-context';
 import {useT} from '@/lib/i18n/provider';
@@ -184,6 +185,12 @@ export default function AccountsPage() {
   /** 账号 × 模型主动探测（issue #270） */
   const [probeOpen, setProbeOpen] = useState(false);
   const [busyFile, setBusyFile] = useState<string | null>(null);
+  /**
+   * 批量选择（issue #553）：按 uid 记选中项——停用走改名回退时文件名会加
+   * `.disabled`，按文件名记会立刻失配；uid 在账号生命周期内稳定。
+   */
+  const [selectedUids, setSelectedUids] = useState<Set<string>>(new Set());
+  const [batchBusy, setBatchBusy] = useState(false);
   /**
    * 列表的检索 / 状态筛选 / 排序 / 页码（P1-3）。
    *
@@ -315,6 +322,29 @@ export default function AccountsPage() {
     return a && b && c;
   }, [reload, poolStatus.reload, groupList.reload]);
 
+  // 桌面端登录态状态（切换功能）：是否挂载/可写、当前登录 uid、是否可切回。
+  // 只读接口，打开页面与每次切换/切回后刷新一次。
+  const [desktopStatus, setDesktopStatus] = useState<{
+    mounted: boolean;
+    writable: boolean;
+    auth_dir: string;
+    hint: string;
+    products: Record<'cn' | 'global', {
+      current_uid: string; current_nickname: string;
+      can_restore: boolean; restore_uid: string; restore_nickname: string;
+    }>;
+  } | null>(null);
+  const loadDesktopStatus = useCallback(async () => {
+    try {
+      const r = await accountApi.desktopStatus();
+      if (r.ok) setDesktopStatus(r);
+    } catch {
+      // 探测失败按"未就绪"处理，切换按钮会禁用并给引导，不阻塞页面其余功能。
+      setDesktopStatus(null);
+    }
+  }, []);
+  useEffect(() => { void loadDesktopStatus(); }, [loadDesktopStatus]);
+
   // 打开页面时自动拉一次实时积分：上游 /status 的 credits 可能滞后数小时，
   // 首次进入应展示真实余额。服务端有 TTL 缓存，重复进入不会频繁请求。
   useEffect(() => {
@@ -441,18 +471,19 @@ export default function AccountsPage() {
       const r = await accountApi.checkinAll(groupId);
       const failed = r.total - r.succeeded;
       // 两类账号都不计入分母，各自补一句说明，否则用户会以为漏签了：
-      //   skipped — 国际版没有签到体系，点多少次都是「已跳过」
+      //   skipped — 账号不支持签到（如企业账号），点多少次都是「已跳过」
       //   already — 今天已经签过，本次没再打上游（这正是「不重复签到」的效果）
       const notes = [
         r.skipped > 0 ? t('accounts.checkinSkippedNote', {skipped: r.skipped}) : '',
+        r.inactive > 0 ? t('accounts.checkinInactiveNote', {inactive: r.inactive}) : '',
         r.skip_tasks > 0 ? t('accounts.checkinSkipTasksNote', {n: r.skip_tasks}) : '',
         r.already > 0 ? t('accounts.checkinAlreadyNote', {n: r.already}) : '',
       ].filter(Boolean).join(' ');
       const note = notes ? ' ' + notes : '';
       if (r.total === 0) {
         // 「今天都已签到」和「没有可签到的账号」是两回事：前者是正常且理想的状态
-        // （说明当天不用再操作），后者说明池子里没有国内版账号。混成一句「没有
-        // 可签到的账号」会让前者看起来像出了问题。
+        // （说明当天不用再操作），后者说明池子里没有可签到的个人账号。混成一句
+        // 「没有可签到的账号」会让前者看起来像出了问题。
         if (r.already > 0) {
           notify.ok(
             t('accounts.checkinNothingPending'),
@@ -578,6 +609,53 @@ export default function AccountsPage() {
     [filtered, page, pageSize],
   );
 
+  const pageUids = useMemo(() => Array.from(paged.rows, (a) => a.uid), [paged.rows]);
+  /** 当前选中且在列表里可见的账号（被删 / 被过滤掉的不计入）。 */
+  const selectedAccounts = useMemo(
+    () => visible.filter((a) => selectedUids.has(a.uid)),
+    [visible, selectedUids],
+  );
+  /** 当前筛选结果里已选中的数量——决定「选择全部筛选结果」按钮是否还需要出现。 */
+  const selectedFilteredCount = useMemo(
+    () => filtered.filter((a) => selectedUids.has(a.uid)).length,
+    [filtered, selectedUids],
+  );
+  const allPageSelected = pageUids.length > 0 && pageUids.every((uid) => selectedUids.has(uid));
+  const somePageSelected = !allPageSelected && pageUids.some((uid) => selectedUids.has(uid));
+
+  const toggleSelected = useCallback((uid: string) => {
+    setSelectedUids((prev) => {
+      const next = new Set(prev);
+      if (next.has(uid)) next.delete(uid);
+      else next.add(uid);
+      return next;
+    });
+  }, []);
+
+  /** 表头全选：只作用于当前页（与表头复选框的视觉范围一致）。 */
+  const togglePageSelected = useCallback(() => {
+    setSelectedUids((prev) => {
+      const next = new Set(prev);
+      const all = pageUids.length > 0 && pageUids.every((uid) => prev.has(uid));
+      for (const uid of pageUids) {
+        if (all) next.delete(uid);
+        else next.add(uid);
+      }
+      return next;
+    });
+  }, [pageUids]);
+
+  /** 选中当前筛选结果里的全部账号（跨页批量操作时不用一页页勾）。 */
+  const selectAllFiltered = useCallback(() => {
+    setSelectedUids((prev) => {
+      const next = new Set(prev);
+      filtered.forEach((a) => next.add(a.uid));
+      return next;
+    });
+  }, [filtered]);
+
+  const clearSelection = useCallback(() => setSelectedUids(new Set()), []);
+
   /**
    * 页码越界时在**渲染期**夹回来（删掉一个账号、或改筛选让条数变少就会越界）。
    *
@@ -609,6 +687,9 @@ export default function AccountsPage() {
       .catch(() => { if (alive) setManualOrder([]); });
     return () => { alive = false; };
   }, [groupId]);
+
+  /* 切换分组 / 版本就是换了一批账号：上一批的选中项不再有意义，直接清空。 */
+  useEffect(() => { setSelectedUids(new Set()); }, [groupId, realm]);
 
   const persistOrder = useCallback(async (order: string[]) => {
     try {
@@ -735,15 +816,15 @@ export default function AccountsPage() {
   /**
    * 今天还没签到的账号数 —— 「全部签到」按钮据此显示与禁用。
    *
-   * 判据与签到按钮的**可见条件**保持一致（国内版、且未被面板停用）：面板停用的
-   * 账号已完全退出账号池、签到也跟着停了，把它算进「待签到」会让按钮牌子上
-   * 永远留着一个点不掉、也签不了的数字。
+   * 判据与签到按钮的**可见条件**保持一致（支持签到、且未被面板停用）。CN 与
+   * global 个人账号都支持签到；企业账号不支持。面板停用的账号已完全退出账号池、
+   * 签到也跟着停了，把它算进「待签到」会让按钮牌子上永远留着一个点不掉、也签不了的数字。
    */
   const pendingCheckin = useMemo(
     () =>
       visible.filter(
         (a) =>
-          (a.realm ?? 'cn') === 'cn' &&
+          a.checkin_supported !== false &&
           a.disabled_by_panel !== true &&
           a.checkin_today == null,
       ).length,
@@ -816,11 +897,86 @@ export default function AccountsPage() {
       }
       (ok ? notify.ok : notify.err)(ok && preferOkMsg ? okMsg : (res.message || okMsg));
       await reloadAll();
+      void loadDesktopStatus();
       window.dispatchEvent(new Event('workbuddy-manager:accounts-changed'));
     } catch (e) {
       notify.err(errText(e));
     } finally {
       setBusyFile(null);
+    }
+  }
+
+  /** 批量停用 / 启用（issue #553）：后端逐账号执行，末尾只重载一次上游。 */
+  async function runBatchDisabled(disabled: boolean) {
+    const targets = [...selectedAccounts];
+    if (!targets.length || batchBusy) return;
+    setBatchBusy(true);
+    try {
+      const r = await accountApi.batchSetDisabled(
+        targets.map((a) => a.file), disabled, groupId);
+      if (r.failed === 0) {
+        notify.ok(disabled
+          ? t('accounts.batchDisabledDone', {n: r.succeeded})
+          : t('accounts.batchEnabledDone', {n: r.succeeded}));
+        setSelectedUids(new Set());
+      } else {
+        const firstIdx = r.results.findIndex((x) => x.ok === false);
+        const first = firstIdx >= 0 ? r.results[firstIdx] : undefined;
+        notify.warn(
+          t('accounts.batchPartial'),
+          t('accounts.batchPartialDetail', {
+            ok: r.succeeded, failed: r.failed,
+            file: targets[firstIdx]?.file ?? first?.file ?? '',
+            message: first?.message ?? '',
+          }),
+        );
+        // 成功的已经处理完，只保留失败项，方便原地重试。
+        const failedUids = targets
+          .filter((_, i) => r.results[i]?.ok === false)
+          .map((a) => a.uid);
+        setSelectedUids(new Set(failedUids));
+      }
+      await reloadAll();
+      window.dispatchEvent(new Event('workbuddy-manager:accounts-changed'));
+    } catch (e) {
+      notify.err(errText(e));
+    } finally {
+      setBatchBusy(false);
+    }
+  }
+
+  /** 批量删除（issue #553）：不可逆，删除凭证文件；整批只重载一次上游。 */
+  async function runBatchDelete() {
+    const targets = [...selectedAccounts];
+    if (!targets.length || batchBusy) return;
+    setBatchBusy(true);
+    try {
+      const r = await accountApi.batchRemove(targets.map((a) => a.file), groupId);
+      if (r.failed === 0) {
+        notify.ok(t('accounts.batchDeletedDone', {n: r.succeeded}));
+        setSelectedUids(new Set());
+      } else {
+        const firstIdx = r.results.findIndex((x) => x.ok === false);
+        const first = firstIdx >= 0 ? r.results[firstIdx] : undefined;
+        notify.warn(
+          t('accounts.batchPartial'),
+          t('accounts.batchPartialDetail', {
+            ok: r.succeeded, failed: r.failed,
+            file: targets[firstIdx]?.file ?? first?.file ?? '',
+            message: first?.message ?? '',
+          }),
+        );
+        const failedUids = targets
+          .filter((_, i) => r.results[i]?.ok === false)
+          .map((a) => a.uid);
+        setSelectedUids(new Set(failedUids));
+      }
+      await reloadAll();
+      window.dispatchEvent(new Event('workbuddy-manager:accounts-changed'));
+    } catch (e) {
+      notify.err(errText(e));
+    } finally {
+      setBatchBusy(false);
     }
   }
 
@@ -1275,9 +1431,10 @@ export default function AccountsPage() {
   /** 单账号操作按钮组 */
   function renderActions(a: Account) {
     const busy = busyFile === a.file;
-    // 国际版没有签到体系（上游对 global 账号直接过滤，不发请求）。
-    // 这一行的「签到」按钮对国际版账号只会返回「已跳过」，属误导，故不显示。
-    const canCheckin = (a.realm ?? 'cn') === 'cn';
+    // 个人账号（CN 与 global）都支持签到；企业账号的 checkin_supported=false。
+    const canCheckin = a.checkin_supported !== false;
+    // 活动任务仍是国内版专属；不能跟着签到一起对国际版放开。
+    const canRunTasks = (a.realm ?? 'cn') === 'cn';
     // 今天已经签过：按钮转为「已签到」并禁用。
     // 为什么要在界面上拦：腾讯对重复签到回 10001（幂等成功），所以点下去「看着
     // 也能成功」——但每次都真打一次 RPC，还会在签到记录里堆一串「今日已签到」，
@@ -1307,12 +1464,12 @@ export default function AccountsPage() {
       rateLimitedModels(a).length > 0 ||
       (a.manual_disabled === true &&
         Boolean(a.manual_reason && a.manual_reason.startsWith('手动冷却')));
-    // 手机卡片宽度只有 260–300px，必须换行（否则最右侧的停用/删除被裁掉）；
-    // 桌面表格改为固定列宽（table-fixed）后，操作列拿到 330px 定宽 —— 10 个图标
-    // 按钮按 h-7 + 2px 间距正好排成一行（9×28+8×2 是常见形态，留了余量），
-    // 所以 md 以上既不需要换行，也不会再把表格推宽（issue #151 的后续反馈）。
+    // 手机卡片宽度只有 260–300px，必须换行（否则最右侧的停用/删除被裁掉）。
+    // 桌面操作列 330px 定宽本按 10 个图标单行设计；新增「桌面端切换/切回」后
+    // 最多 11 个，单行放不下会挤压前面图标 —— 统一允许 flex-wrap：屏幕放不下
+    // 自动折到第二行（右对齐），不再强求 md 以上单行。
     return (
-      <div className="flex flex-wrap justify-end gap-1 md:flex-nowrap md:gap-0.5">
+      <div className="flex flex-wrap justify-end gap-1">
         {/* 备注（issue #67）：只动本端库里的一行文本，不碰上游、不重启容器，
             所以放在最前——它是最轻的动作。任何状态下的账号都能写备注：
             停用的号恰恰更容易忘了它是谁。 */}
@@ -1393,9 +1550,9 @@ export default function AccountsPage() {
         {/* 活动任务（单账号）：与「任务」页的一键执行是同一套（调用上游
             task_runner.py），区别是只对这一个账号跑 —— 池子里某个号想单独
             补一轮任务时，不必把全部账号再跑一遍。国际版不适用 CN 任务中心
-            （脚本自己会 skip），所以与签到按钮同一个可见条件。
+            （脚本自己会 skip），所以仍按国内版显示，不能跟着签到一起放开。
             分组账号同样可用（issue #274）：脚本通过 WB2A_AUTHS 读该分组的目录。 */}
-        {(!off || viaBit) && canCheckin && (
+        {(!off || viaBit) && canRunTasks && (
           <Button
             variant="ghost"
             size="icon"
@@ -1504,8 +1661,91 @@ export default function AccountsPage() {
         >
           {stopped ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
         </Button>
+        {/* 切换到 WorkBuddy 桌面端登录态（fork 新增）：把本账号的 token 写进桌面端
+            .info 会话，顶掉桌面端当前登录的号。只改桌面登录态，不动本号池文件。
+            · 当前登录账号 + 有备份 → 青色 Undo2（切回）；其它账号 → 紫色 MonitorSmartphone（切换）
+            · 未挂载 / 不可写 → 图标置灰、不可点击，悬停用 Tooltip 显示原因与引导。
+              用 Tooltip 而非原生 title：disabled 按钮上原生 title 在部分浏览器不弹
+              （本页 renderStatus 已有同款结论），Radix Tooltip 悬停即显。 */}
+        {(() => {
+          const product: 'cn' | 'global' = (a.realm ?? 'cn') === 'cn' ? 'cn' : 'global';
+          const dsProduct = desktopStatus?.products?.[product];
+          const ready = Boolean(desktopStatus?.mounted && desktopStatus?.writable);
+          const isCurrent = Boolean(dsProduct?.current_uid && dsProduct.current_uid === a.uid);
+          const canRestore = isCurrent && Boolean(dsProduct?.can_restore);
+          const hint = !desktopStatus
+            ? t('accounts.desktopStatusChecking')
+            : !desktopStatus.mounted
+              ? t('accounts.desktopNotMounted')
+              : !desktopStatus.writable
+                ? t('accounts.desktopNotWritable')
+                : '';
+          const icon = canRestore
+            ? <Undo2 className="h-3.5 w-3.5" />
+            : <MonitorSmartphone className="h-3.5 w-3.5" />;
+          const actionTitle = canRestore
+            ? t('accounts.restoreDesktopTitle', {name: dsProduct?.restore_nickname || dsProduct?.restore_uid || ''})
+            : t('accounts.switchDesktop');
+
+          // 不可用：置灰 + Tooltip 引导，点击不发生。
+          if (!ready) {
+            return (
+              <Tooltip>
+                {/* disabled 按钮不派发 pointer 事件，用 span 包一层作 trigger，
+                    并给 tabIndex 让键盘用户也能聚焦看到引导。 */}
+                <TooltipTrigger asChild>
+                  <span className="inline-flex cursor-not-allowed" tabIndex={0} aria-label={hint}>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="h-7 w-7 rounded-md text-muted-foreground opacity-50"
+                      disabled
+                    >
+                      {icon}
+                    </Button>
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent className="max-w-[280px] py-2">
+                  <div className="space-y-1 text-left leading-4">
+                    <p className="font-semibold">{t('accounts.desktopNotReadyTitle')}</p>
+                    <p>{hint}</p>
+                  </div>
+                </TooltipContent>
+              </Tooltip>
+            );
+          }
+
+          // 可用：确认弹窗照旧，原生 title 直接显示动作。
+          return (
+            <ConfirmDialog
+              title={canRestore ? actionTitle : t('accounts.switchDesktopTitle')}
+              description={canRestore
+                ? t('accounts.restoreDesktopDesc', {name: dsProduct?.restore_nickname || dsProduct?.restore_uid || ''})
+                : t('accounts.switchDesktopDesc', {name: a.nickname || a.uid})}
+              confirmText={canRestore ? t('accounts.restoreDesktopConfirm') : t('accounts.switchDesktopConfirm')}
+              onConfirm={() => canRestore
+                ? run(a.file, () => accountApi.restoreDesktop(a.file, product, groupId),
+                      t('accounts.restoreDesktopDone'))
+                : run(a.file, () => accountApi.switchDesktop(a.file, groupId, product),
+                      t('accounts.switchDesktopDone'))}
+              trigger={
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className={'h-7 w-7 rounded-md ' + (canRestore
+                    ? 'text-cyan-600 hover:text-cyan-700 dark:text-cyan-400'
+                    : 'text-violet-600 hover:text-violet-700 dark:text-violet-400')}
+                  title={actionTitle}
+                  disabled={busy}
+                >
+                  {icon}
+                </Button>
+              }
+            />
+          );
+        })()}
         {/* 账号名放说明里而不是标题：名称可能很长，18px 标题在 380px 弹窗里一折行就挤乱。
-            窄屏用 min() 保住两侧 1rem 留白，单写 380px 会在 <412px 的手机上贴满屏幕边缘。 */}
+             窄屏用 min() 保住两侧 1rem 留白，单写 380px 会在 <412px 的手机上贴满屏幕边缘。 */}
         <ConfirmDialog
           title={t('accounts.deleteTitle')}
           description={t('accounts.deleteDesc', {name: a.nickname || a.uid})}
@@ -1615,16 +1855,15 @@ export default function AccountsPage() {
                 <span className="sm:hidden">{t('accounts.probeShort')}</span>
               </Button>
             )}
-            {/* 「全部签到」仅国内版显示：国际版**没有签到体系**（上游调度器对
-                global 账号直接过滤，不发请求）。显示一个按下去只会得到「已跳过」
-                的按钮是误导，直接不给。 */}
+            {/* 「全部签到」对 CN 与 global 都显示：两边个人账号都支持每日签到；
+                企业账号由后端 checkin_supported 标记跳过，不进待签数。 */}
             {/* 「全部签到」反映当天状态：
                 · 还有待签的 → 文案回到「全部签到」，并带上待签数（不用点进去数）
                 · 今天都签过了 → 文案变「今日已签」并禁用。禁用比「点了提示已签到」
                   更好：重复点击本来就不该发生，让按钮自己说出原因，比点完再报错省一次往返。
                 判据 pendingCheckin 与每行签到按钮的可见条件一致，不会出现
                 「按钮说还有 1 个、列表里却找不到那个号」的矛盾。 */}
-            {isAdmin && realm === 'cn' && (
+            {isAdmin && (
               <Button
                 size="sm"
                 variant="outline"
@@ -1694,7 +1933,15 @@ export default function AccountsPage() {
           从右边跳到左边，看起来像按钮错位（issue #337）。
           本页没有早返回的整页守卫（取不到账号时只在下面给错误态）。 */}
       <PageSectionTabs />
-      <AccountRiskWarnings upstreamId={groupId} activeOnly />
+
+      {/* 桌面端切换未就绪引导：只有挂载了宿主 auth 目录且可写才允许切换。
+          未挂载时给出可照做的挂载命令，避免用户面对一个灰掉的按钮不知所以。 */}
+      {desktopStatus && !(desktopStatus.mounted && desktopStatus.writable) && (
+        <div className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+          <div className="font-semibold">{t('accounts.desktopNotReadyTitle')}</div>
+          <div className="mt-1 whitespace-pre-line">{desktopStatus.hint}</div>
+        </div>
+      )}
 
       <div className="flex flex-wrap items-center gap-2">
           <Button
@@ -1876,6 +2123,76 @@ export default function AccountsPage() {
         </section>
       )}
 
+      {/* 批量操作栏（issue #553）：管理员勾选账号后出现。放在筛选区与列表之间，
+          位置固定，不随滚动跑掉；未选中时不占地方。 */}
+      {isAdmin && accounts && selectedAccounts.length > 0 && (
+        <section className="flex flex-wrap items-center gap-2 rounded-[20px] bg-primary/5 px-3.5 py-2.5 ring-1 ring-primary/20">
+          <span className="mr-auto text-xs font-medium">
+            {t('accounts.batchSelected', {n: selectedAccounts.length})}
+          </span>
+          {selectedFilteredCount < filtered.length && (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-7 rounded-full text-xs"
+              onClick={selectAllFiltered}
+              disabled={batchBusy}
+            >
+              {t('accounts.batchSelectAll', {n: filtered.length})}
+            </Button>
+          )}
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-7 rounded-full text-xs"
+            onClick={() => void runBatchDisabled(true)}
+            disabled={batchBusy}
+            title={t('accounts.batchDisableTitle')}
+          >
+            <Pause className="h-3.5 w-3.5" />
+            {t('accounts.batchDisable')}
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-7 rounded-full text-xs"
+            onClick={() => void runBatchDisabled(false)}
+            disabled={batchBusy}
+            title={t('accounts.batchEnableTitle')}
+          >
+            <Play className="h-3.5 w-3.5" />
+            {t('accounts.batchEnable')}
+          </Button>
+          <ConfirmDialog
+            title={t('accounts.batchDeleteTitle')}
+            description={t('accounts.batchDeleteDesc', {n: selectedAccounts.length})}
+            confirmText={t('accounts.batchDeleteConfirm', {n: selectedAccounts.length})}
+            destructive
+            onConfirm={runBatchDelete}
+            trigger={
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 rounded-full text-xs text-red-500 hover:text-red-600"
+                disabled={batchBusy}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {t('accounts.batchDelete')}
+              </Button>
+            }
+          />
+          <Button
+            variant="ghost"
+            size="sm"
+            className="h-7 rounded-full text-xs"
+            onClick={clearSelection}
+            disabled={batchBusy}
+          >
+            {t('accounts.batchClear')}
+          </Button>
+        </section>
+      )}
+
       {accounts && (
       <section className="overflow-hidden rounded-[20px] bg-muted">
         {/* 手机端：卡片列表。表格 6 列在窄屏需要横向滚动，读一行要来回拖，
@@ -1885,6 +2202,15 @@ export default function AccountsPage() {
             <div key={a.file} className="space-y-2.5 px-3.5 py-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-2.5">
+                  {isAdmin && (
+                    <input
+                      type="checkbox"
+                      className="h-4 w-4 shrink-0 accent-primary"
+                      aria-label={t('accounts.selectAccountAria')}
+                      checked={selectedUids.has(a.uid)}
+                      onChange={() => toggleSelected(a.uid)}
+                    />
+                  )}
                   {renderAvatar(a)}
                   <div className="min-w-0">
                     <div
@@ -1958,11 +2284,23 @@ export default function AccountsPage() {
         <Table className="table-fixed wb-first-left [&_td]:overflow-hidden">
           <TableHeader>
             <TableRow className="border-b border-border/60 hover:bg-transparent">
-              <TableHead className="w-[17%] pl-4 text-[11px] text-muted-foreground">{t('accounts.colNickname')}</TableHead>
-              <TableHead className="w-[14%] text-[11px] text-muted-foreground">UID</TableHead>
-              <TableHead className="w-[14%] text-[11px] text-muted-foreground">{t('accounts.colStatus')}</TableHead>
-              <TableHead className="w-[14%] text-[11px] text-muted-foreground">{t('metric.credits')}</TableHead>
-              <TableHead className="w-[13%] text-[11px] text-muted-foreground">{t('accounts.colExpiry')}</TableHead>
+              {isAdmin && (
+                <TableHead className="w-[32px] pl-3 pr-0">
+                  <input
+                    type="checkbox"
+                    className="h-3.5 w-3.5 accent-primary align-middle"
+                    aria-label={t('accounts.selectPageAria')}
+                    checked={allPageSelected}
+                    ref={(el) => { if (el) el.indeterminate = somePageSelected; }}
+                    onChange={togglePageSelected}
+                  />
+                </TableHead>
+              )}
+              <TableHead className={(isAdmin ? 'pl-1.5' : 'pl-4') + ' w-[15%] text-[11px] text-muted-foreground'}>{t('accounts.colNickname')}</TableHead>
+              <TableHead className="w-[13%] text-[11px] text-muted-foreground">UID</TableHead>
+              <TableHead className="w-[13%] text-[11px] text-muted-foreground">{t('accounts.colStatus')}</TableHead>
+              <TableHead className="w-[13%] text-[11px] text-muted-foreground">{t('metric.credits')}</TableHead>
+              <TableHead className="w-[12%] text-[11px] text-muted-foreground">{t('accounts.colExpiry')}</TableHead>
               {hasProxyUi && <TableHead className="w-[10%] text-[11px] text-muted-foreground">{t('accounts.proxyLine')}</TableHead>}
               {isAdmin && <TableHead className="w-[330px] whitespace-nowrap pr-4 text-right text-[11px] text-muted-foreground">{t('accounts.colActions')}</TableHead>}
             </TableRow>
@@ -1975,8 +2313,19 @@ export default function AccountsPage() {
                 className={'border-b border-border/40' + (draggingUid === a.uid
                   ? ' bg-primary/10 outline-2 -outline-offset-2 outline-primary/50' : '')}
               >
+                {isAdmin && (
+                  <TableCell className="pl-3 pr-0">
+                    <input
+                      type="checkbox"
+                      className="h-3.5 w-3.5 accent-primary align-middle"
+                      aria-label={t('accounts.selectAccountAria')}
+                      checked={selectedUids.has(a.uid)}
+                      onChange={() => toggleSelected(a.uid)}
+                    />
+                  </TableCell>
+                )}
                 <TableCell
-                  className={'pl-4' + (isAdmin && sort === 'manual' ? ' cursor-grab' : '')}
+                  className={(isAdmin ? 'pl-1.5' : 'pl-4') + (isAdmin && sort === 'manual' ? ' cursor-grab' : '')}
                   onPointerDown={(e) => handleDragPointerDown(e, a)}
                 >
                   <div className="flex items-center gap-2.5">
