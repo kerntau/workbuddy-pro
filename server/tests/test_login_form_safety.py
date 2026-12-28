@@ -20,7 +20,7 @@ import unittest
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[2]
-_LOGIN = _ROOT / 'web' / 'app' / '(auth)' / 'login' / 'page.tsx'
+_LOGIN = _ROOT / 'web' / 'components' / 'common' / 'auth' / 'LoginLanding.tsx'
 
 
 class LoginFormSafetyTest(unittest.TestCase):
@@ -29,18 +29,11 @@ class LoginFormSafetyTest(unittest.TestCase):
 
     def test_form_declares_post_method(self) -> None:
         form = re.search(r'<form\b[^>]*>', self.src)
-        if form is None:
-            self.assertNotRegex(self.src, r'type="password"',
-                                '登录页没有表单，却出现了密码输入框')
-            return
+        self.assertIsNotNone(form, '找不到登录表单')
         self.assertIn('method="post"', form.group(0),
                       '登录表单没有声明 method="post"：JS 未就绪时原生提交会把密码拼进 URL')
 
     def test_submit_button_is_gated_on_hydration(self) -> None:
-        if re.search(r'<form\b', self.src) is None:
-            self.assertNotRegex(self.src, r'<Button\s+type="submit"',
-                                '登录页没有表单，却出现了提交按钮')
-            return
         self.assertRegex(self.src, r'const \[ready,\s*setReady\]\s*=\s*useState',
                          '登录页缺少「已挂载」状态')
         self.assertRegex(self.src, r'useEffect\(\(\)\s*=>\s*setReady\(true\)',

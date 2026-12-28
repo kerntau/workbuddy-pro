@@ -37,7 +37,7 @@ import {useT} from '@/lib/i18n/provider';
  * - 弹窗内部与登录提交逻辑保持原样（含从 DOM 读值以兼容密码管理器自动填充）。
  */
 export default function LoginLanding() {
-  const {me, loading, login} = useAuth();
+  const {verifiedUsername, login} = useAuth();
   const router = useRouter();
   const t = useT();
   const [username, setUsername] = useState('');
@@ -45,6 +45,7 @@ export default function LoginLanding() {
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [ready, setReady] = useState(false);
   const [loginOpen, setLoginOpen] = useState(false);
   const secretClicks = useRef(0);
   const secretTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -54,9 +55,11 @@ export default function LoginLanding() {
   // Suspense，为一行提示不值得改整页结构。
   const [expired, setExpired] = useState(false);
 
+  useEffect(() => setReady(true), []);
+
   useEffect(() => {
-    if (!loading && me) router.replace('/dashboard');
-  }, [loading, me, router]);
+    if (verifiedUsername) router.replace('/dashboard');
+  }, [verifiedUsername, router]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -127,7 +130,6 @@ export default function LoginLanding() {
     setBusy(true);
     try {
       await login(finalUser, finalPass);
-      router.replace('/dashboard');
     } catch (err) {
       setError(errText(err));
     } finally {
@@ -257,7 +259,7 @@ export default function LoginLanding() {
               </div>
             </DialogBody>
             <DialogFooter>
-              <Button type="submit" disabled={busy} className="w-full rounded-full">
+              <Button type="submit" disabled={busy || !ready} className="w-full rounded-full">
                 {busy ? <Loader2 className="size-4 animate-spin" /> : <LogIn className="size-4" />}
                 {t('login.submit')}
               </Button>
