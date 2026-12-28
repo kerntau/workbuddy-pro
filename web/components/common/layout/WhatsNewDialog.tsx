@@ -37,9 +37,9 @@ import type {Changelog, ChangelogItem} from '@/lib/types';
 const SEEN_KEY = 'wb.whats-new.seen';
 
 /** 仓库地址：Star 模块与免责声明链接共用，避免两处各写一份而漂移。 */
-const REPO_URL = 'https://github.com/ithtelab/workbuddy-manager';
+const REPO_URL = 'https://github.com/kerntau/workbuddy-pro';
 /** 界面上展示的仓库简写（链接文字用，省略协议与末尾斜杠）。 */
-const REPO_PATH = 'github.com/ithtelab/workbuddy-manager';
+const REPO_PATH = 'github.com/kerntau/workbuddy-pro';
 
 /** 分类色点（与「设置 → 更新日志」同一套语义色） */
 const SECTION_DOT: Record<string, string> = {
@@ -281,7 +281,7 @@ export function WhatsNewDialog() {
                 <RichText text={t('whatsNew.boundary')} />
               </span>{' '}
               <a
-                href={`${REPO_URL}#使用边界与免责声明`}
+                href={REPO_URL}
                 target="_blank"
                 rel="noreferrer"
                 className="whitespace-nowrap underline underline-offset-2 hover:text-amber-900 dark:hover:text-amber-100"
@@ -297,7 +297,7 @@ export function WhatsNewDialog() {
             <Star className="size-3.5 shrink-0" />
             {t('whatsNew.starLink')}
           </a>
-          <a href={`${REPO_URL}#使用边界与免责声明`} target="_blank" rel="noreferrer" className="text-end text-amber-800 underline underline-offset-2 dark:text-amber-200">
+          <a href={REPO_URL} target="_blank" rel="noreferrer" className="text-end text-amber-800 underline underline-offset-2 dark:text-amber-200">
             {t('whatsNew.disclaimerLink')}
           </a>
         </div>

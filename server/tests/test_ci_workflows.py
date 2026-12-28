@@ -35,9 +35,9 @@ class WorkflowTest(unittest.TestCase):
                         'v1.0.0-' + 'x' * 115):
                 with self.subTest(workflow=name, tag=tag), tempfile.TemporaryDirectory() as tmp:
                     result = subprocess.run(
-                        ['bash', '-eu', '-c', step['run']], cwd=tmp, timeout=10,
+                        [shutil.which('bash'), '-eu', '-c', step['run']], cwd=tmp, timeout=10,
                         env={**os.environ, 'TAG': tag, 'GITHUB_OUTPUT': 'result.txt',
-                             'GITHUB_REPOSITORY_OWNER': 'TestOwner'},
+                             'GITHUB_REPOSITORY_OWNER': 'TestOwner', 'GITHUB_REPOSITORY': 'TestOwner/workbuddy-pro'},
                         capture_output=True, encoding='utf-8',
                     )
                     output = Path(tmp) / 'result.txt'
@@ -46,6 +46,9 @@ class WorkflowTest(unittest.TestCase):
                         lines = output.read_text(encoding='utf-8').splitlines()
                         self.assertIn(f'tag={tag}', lines)
                         self.assertIn(f'version={tag[1:]}', lines)
+                        if name == 'publish-images':
+                            self.assertIn('image=ghcr.io/testowner/workbuddy-pro', lines)
+                            self.assertIn('upstream=ghcr.io/testowner/workbuddy2api', lines)
                     else:
                         self.assertNotEqual(result.returncode, 0)
                         self.assertFalse(output.exists())

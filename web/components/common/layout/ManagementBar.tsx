@@ -802,7 +802,7 @@ export function ManagementBar() {
                             {me.username}
                           </div>
                           <div className="truncate text-xs text-muted-foreground">
-                            WorkBuddy Manager
+                            Workbuddy Pro
                           </div>
                           <div className="mt-2 flex flex-wrap items-center gap-1.5">
                             <Badge variant="secondary" className="h-5 rounded-full px-2 text-[10px]">
@@ -843,11 +843,9 @@ export function ManagementBar() {
                           destructive
                           onConfirm={async () => {
                             try {
-                              await authApi.revokeSessions();
+                              await logout(() => authApi.revokeSessions());
                               notify.ok(t('profile.revoked'));
-                              // 服务端已失效所有会话（含本机），必须回登录页
                               setProfileOpen(false);
-                              await logout(true);
                             } catch (e) {
                               notify.err(errText(e));
                             }

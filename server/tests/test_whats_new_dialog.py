@@ -62,11 +62,11 @@ class WhatsNewCopyTest(unittest.TestCase):
                 'starTitle', 'starBody', 'starLink')
 
     def test_star_block_links_to_the_repo(self) -> None:
-        """2k Stars 模块必须同时给出仓库地址与 Star 入口，且都指向本仓库。"""
+        """项目支持模块必须同时给出仓库地址与 Star 入口，且都指向本仓库。"""
         src = _DIALOG.read_text(encoding='utf-8')
-        self.assertIn('whatsNew.starTitle', src, '弹窗里没有 Star 里程碑')
+        self.assertIn('whatsNew.starTitle', src, '弹窗里没有项目支持标题')
         self.assertIn('whatsNew.starLink', src, '没有 Star 按钮')
-        self.assertIn('https://github.com/ithtelab/workbuddy-manager', src)
+        self.assertIn('https://github.com/kerntau/workbuddy-pro', src)
         # 仓库地址只写一份常量：两处各写一份必然会漂移
         self.assertIn('const REPO_URL', src)
         # GitHub 已把 stargazer / watcher 列表收窄为仓库管理员与协作者可见，
